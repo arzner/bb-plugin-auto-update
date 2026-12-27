@@ -9,6 +9,7 @@ import { join } from "node:path";
 
 import { chromium, type Page } from "playwright-core";
 
+type Clip = { x: number; y: number; width: number; height: number };
 const VIEWPORT = { width: 1440, height: 900 };
 
 export interface ImageOptions {
@@ -29,7 +30,7 @@ export async function captureImages(options: ImageOptions): Promise<void> {
     writeFileSync(join(options.root, path), png);
     options.log(`${path} (${Math.round(png.length / 1024)} KB)`);
   };
-  const shoot = async (page: Page, path: string): Promise<Buffer> => {
+  const shoot = async (page: Page, path: string, clip?: Clip): Promise<Buffer> => {
     await page.mouse.move(VIEWPORT.width - 2, VIEWPORT.height - 2);
     await page.waitForTimeout(800);
     const text = await page.evaluate(() =>
@@ -37,25 +38,33 @@ export async function captureImages(options: ImageOptions): Promise<void> {
     );
     const found = secrets.filter((secret) => text.toLowerCase().includes(secret.toLowerCase()));
     if (found.length > 0) throw new Error(`${path} would show ${found.length} private value(s); not written`);
-    const png = await page.screenshot();
+    const png = await page.screenshot(clip === undefined ? {} : { clip });
     save(path, png);
     return png;
   };
-  /** Scrolls the settings page so that `text` is near the top. */
-  const settings = async (page: Page, text: string) => {
+  const settings = async (page: Page) => {
     await page.goto(`${options.updates}/settings/plugins/auto-update`, { waitUntil: "domcontentloaded" });
     await page.getByText("Rolled back", { exact: false }).first().waitFor({ timeout: 30_000 });
-    await page.getByText(text, { exact: true }).first().evaluate((element) => element.scrollIntoView({ block: "start" }));
+  };
+  /** Scrolls to the update list and returns the area it covers. */
+  const updateList = async (page: Page): Promise<Clip> => {
+    await settings(page);
+    const list = page.locator("ul", { hasText: "Rolled back" }).last();
+    await list.evaluate((element) => element.scrollIntoView({ block: "end" }));
+    await page.waitForTimeout(500);
+    const top = (await page.getByRole("button", { name: "Check now" }).boundingBox())!;
+    const box = (await list.boundingBox())!;
+    return { x: box.x - 24, y: top.y - 52, width: box.width + 48, height: box.y + box.height - top.y + 76 };
   };
 
   try {
     for (const dir of ["screenshots", "docs"]) mkdirSync(join(options.root, dir), { recursive: true });
     {
       const page = await open();
-      await settings(page, "Updates");
-      await shoot(page, "screenshots/updates.png");
-      await settings(page, "Update plugins");
+      await settings(page);
       await shoot(page, "screenshots/settings.png");
+      await updateList(page);
+      await shoot(page, "screenshots/updates.png");
     }
     {
       const page = await open();
@@ -64,8 +73,7 @@ export async function captureImages(options: ImageOptions): Promise<void> {
       await shoot(page, "screenshots/self-update.png");
     }
     const page = await open(2);
-    await settings(page, "Updates");
-    const frame = await shoot(page, "docs/hero.png");
+    const frame = await shoot(page, "docs/hero.png", await updateList(page));
     const icon = readFileSync(join(options.root, "assets", "icon.svg"), "utf8").replace('stroke="#000"', 'stroke="#f4f6fa"');
     const card = await (await browser.newContext({ viewport: { width: 1280, height: 640 }, offline: true })).newPage();
     await card.setContent(`<!doctype html><style>
@@ -74,7 +82,7 @@ export async function captureImages(options: ImageOptions): Promise<void> {
       header { height: 190px; padding: 30px 64px 0; display: flex; align-items: center; gap: 28px }
       svg { width: 84px; height: 84px } h1 { font-size: 56px; line-height: 1 } p { margin-top: 14px; font-size: 24px; color: #b8c2d6 }
       .frame { margin: 0 64px; height: 450px; overflow: hidden; border-radius: 12px 12px 0 0; background: #fff }
-      img { display: block; width: 1481px; margin-left: -329px }
+      img { display: block; width: 1100px; margin: 0 auto }
     </style><header>${icon}<div><h1>Auto Update</h1><p>Plugins, Codex and Claude Code update while bb is idle</p></div></header>
     <div class="frame"><img src="data:image/png;base64,${frame.toString("base64")}"></div>`);
     save("docs/social-preview.png", await card.screenshot());

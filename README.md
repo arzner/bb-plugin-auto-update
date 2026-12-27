@@ -2,6 +2,16 @@
 
 Installs updates for your plugins, Codex and Claude Code while bb is idle, the way bb updates itself. Everything is off until you turn it on.
 
+![Update list with installed, held back and rolled back updates](docs/hero.png)
+
+## Install
+
+```sh
+bb plugin install auto-update
+```
+
+Then choose what to update in Settings → Auto Update, or with the commands below.
+
 ## How it works
 
 1. Checks for updates every hour.
@@ -22,6 +32,12 @@ Installs updates for your plugins, Codex and Claude Code while bb is idle, the w
 | Idle minutes before installing | 15 | 0 to 1440 |
 | Notify about results | On | Uses the Push notifications plugin |
 
+## Screenshots
+
+| Settings | Updates | Self-update |
+| --- | --- | --- |
+| ![Settings](screenshots/settings.png) | ![Updates](screenshots/updates.png) | ![Automation](screenshots/self-update.png) |
+
 ## Commands
 
 ```sh
@@ -39,8 +55,10 @@ bb auto-update history
 - Plugins run with full access to bb. An automatic update installs code nobody reviewed, so list only plugins you trust.
 - bb rolls back a plugin that fails to start. A failed Codex or Claude Code update is not rolled back.
 - A version that was rolled back, or failed three times, is skipped until a newer one is released.
-- Plugins below 1.0 have no major versions to hold back, so 0.1 to 0.2 installs automatically.
+- Plugins update within the version range they were installed with. For newer releases outside it, see [Plugin Updates](https://getbb.app/marketplace/plugin-updates).
+- Plugins below 1.0 have no major versions to hold back, so 0.1 to 0.2 installs automatically if the range allows it.
 - Built-in plugins update with bb. Turn that on with `bb updates app auto on`.
+- This plugin can update itself only when it was installed from the marketplace or a git version range, not from a local folder.
 - The self-update script uses the RPC methods of bb's Automations plugin, which bb does not document. If they change, `bb auto-update status` shows the problem.
 
 ## Development
@@ -50,6 +68,7 @@ npm install
 npm test
 npm run typecheck
 npm run build
+npm run livecheck
 ```
 
-Test in a throwaway bb with its own data directory and ports, not in the bb you work in.
+`npm run livecheck` runs real updates in two throwaway bbs with their own data directories and ports. See [docs/RELEASE.md](docs/RELEASE.md) for releases and screenshots.

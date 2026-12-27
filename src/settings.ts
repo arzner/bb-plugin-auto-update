@@ -8,13 +8,13 @@ export const SETTINGS = {
     description:
       "Plugins run with full access to bb, so an automatic update installs new code without a review. Built-in plugins update with bb.",
     options: ["off", "listed", "all"],
-    experimental_optionLabels: { off: "Off", listed: "Only the plugins listed below", all: "All plugins" },
+    experimental_optionLabels: { off: "Off", listed: "Listed plugins", all: "All plugins" },
     default: "off",
   },
   pluginIds: {
     type: "string",
     label: "Plugins to update",
-    description: "Comma-separated plugin IDs, used with “Only the plugins listed below”.",
+    description: "Comma-separated plugin IDs, used with “Listed plugins”.",
     default: "",
   },
   allowMajor: {
