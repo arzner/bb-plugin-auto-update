@@ -34,31 +34,28 @@ const major = (label) => Number(/^v?(\\d+)\\.\\d+\\.\\d+/.exec(label)?.[1] ?? Na
 // One attempt per version and day. All script automations share the working directory, hence the own folder.
 const DIR = "auto-update-plugin";
 const FILE = DIR + "/attempts.json";
-const attemptDays = (version) => {
+const readAttempts = (version) => {
   try {
     const attempts = JSON.parse(fs.readFileSync(FILE, "utf8"));
-    return attempts.version === version ? attempts.days : [];
-  } catch {
-    return [];
-  }
+    if (attempts.version === version) return attempts;
+  } catch {}
+  return { version, days: [], error: null };
+};
+const writeAttempts = (attempts) => {
+  fs.mkdirSync(DIR, { recursive: true });
+  fs.writeFileSync(FILE, JSON.stringify(attempts));
 };
 
-/** Why the update has to wait, or null. A plugin too broken to answer can still be updated. */
-function waitFor() {
+/** Why the update has to wait, or null. The plugin decides and holds new messages, unless it does not run at all. */
+function waitFor(plugin, from, to) {
+  if (plugin.status === "running") {
+    const answer = json("auto-update", "prepare-self-update", "--from", from, "--to", to);
+    if (answer.ready === true) return null;
+    return typeof answer.reason === "string" ? answer.reason : "unexpected answer from the plugin";
+  }
   const running = json("updates", "status").appUpdate?.runningThreadCount;
   if (typeof running !== "number") return "bb did not say how many threads run";
-  if (running > 0) return running + " thread(s) running";
-  let status;
-  try {
-    status = json("auto-update", "status");
-  } catch {
-    return null;
-  }
-  if (status.self.on !== true) return "self-update is turned off";
-  if (status.runningThreads > 0) return status.runningThreads + " thread(s) running";
-  if (status.installing) return "another update is installing";
-  if (status.idleForMs < status.idleMinutes * 60000) return "bb was in use a moment ago";
-  return null;
+  return running > 0 ? running + " thread(s) running" : null;
 }
 
 function main() {
@@ -77,15 +74,24 @@ function main() {
   const next = entry.candidate;
   if (plugin.updateState?.lastFailure?.version === next.version) return;
   if (process.env.AUTO_UPDATE_ALLOW_MAJOR !== "1" && !(major(next.label) <= major(entry.installed.label))) return console.log("Not updating to " + next.label + ": new major version");
-  const days = attemptDays(next.version);
+  const attempts = readAttempts(next.version);
   const today = new Date().toISOString().slice(0, 10);
-  if (days.includes(today)) return console.log("Not updating to " + next.label + ": already tried today");
-  if (days.length >= 3) return console.log("Not updating to " + next.label + ": it failed on three days");
-  const reason = waitFor();
+  if (attempts.days.includes(today) || attempts.days.length >= 3) {
+    // Failing again keeps the reason visible in Automations and in the plugin's status.
+    if (attempts.error) throw new Error("Update to " + next.label + " failed: " + attempts.error);
+    return console.log("Not updating to " + next.label + ": already tried");
+  }
+  const reason = waitFor(plugin, entry.installed.label, next.label);
   if (reason !== null) return console.log("Not updating now: " + reason);
-  fs.mkdirSync(DIR, { recursive: true });
-  fs.writeFileSync(FILE, JSON.stringify({ version: next.version, days: [...days, today] }));
-  console.log(bb("plugin", "update", id, "--yes").trim());
+  attempts.days.push(today);
+  writeAttempts(attempts);
+  try {
+    console.log(bb("plugin", "update", id, "--yes").trim());
+  } catch (error) {
+    attempts.error = String(error.stderr || error.message).trim().slice(-500);
+    writeAttempts(attempts);
+    throw error;
+  }
 }
 main();
 `;

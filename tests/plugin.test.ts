@@ -99,37 +99,38 @@ describe("the self-update automation", () => {
     await service.done;
   });
 
-  const ready = { self: { on: true }, runningThreads: 0, installing: null, idleForMs: 900_000, idleMinutes: 15 };
   /** Runs the real script against a stand-in `bb` that logs its calls. */
-  function runScript(options: { listed?: object[]; entry?: object; allowMajor?: string; running?: number; status?: object | null; updateFails?: boolean; failedDays?: string[] }) {
+  function runScript(options: { listed?: object[]; entry?: object; allowMajor?: string; running?: number; answer?: object | string; updateFails?: boolean; days?: string[]; error?: string }) {
     const dir = mkdtempSync(join(tmpdir(), "self-update-"));
     const log = join(dir, "calls");
     const bb = join(dir, "bb");
-    const status = options.status === undefined ? ready : options.status;
     const replies: Record<string, string> = {
-      "plugin list --json": JSON.stringify({ plugins: options.listed ?? [{ id: "auto-update", enabled: true, updateState: {} }] }),
+      "plugin list --json": JSON.stringify({ plugins: options.listed ?? [{ id: "auto-update", enabled: true, status: "running", updateState: {} }] }),
       "plugin outdated --json": JSON.stringify([options.entry ?? {}]),
       "updates status --json": JSON.stringify({ appUpdate: { runningThreadCount: options.running ?? 0 } }),
-      ...(status === null ? {} : { "auto-update status --json": JSON.stringify(status) }),
+      ...(options.entry && "candidate" in options.entry
+        ? { [`auto-update prepare-self-update --from ${(options.entry as any).installed.label} --to ${(options.entry as any).candidate.label} --json`]:
+            typeof options.answer === "string" ? options.answer : JSON.stringify(options.answer ?? { ready: true, reason: null }) }
+        : {}),
       ...(options.updateFails ? {} : { "plugin update auto-update --yes": "updated" }),
       "automation delete auto_1 --project proj_personal --yes": "deleted",
     };
     writeFileSync(log, "");
     mkdirSync(join(dir, "auto-update-plugin"));
-    if (options.failedDays) writeFileSync(join(dir, "auto-update-plugin/attempts.json"), JSON.stringify({ version: "commit-0.2.0", days: options.failedDays }));
+    if (options.days) writeFileSync(join(dir, "auto-update-plugin/attempts.json"), JSON.stringify({ version: "commit-0.2.0", days: options.days, error: options.error ?? null }));
     writeFileSync(
       bb,
       `#!${process.execPath}\nconst args = process.argv.slice(2).join(" ");\nrequire("fs").appendFileSync(${JSON.stringify(log)}, args + "\\n");\n` +
         `const reply = ${JSON.stringify(replies)}[args];\nif (reply === undefined) process.exit(1);\nconsole.log(reply);\n`,
     );
     chmodSync(bb, 0o755);
-    const { stdout, status: exitCode } = spawnSync(process.execPath, ["-e", SELF_UPDATE_SCRIPT], {
+    const { stdout, stderr, status: exitCode } = spawnSync(process.execPath, ["-e", SELF_UPDATE_SCRIPT], {
       cwd: dir,
       encoding: "utf8",
       env: { BB_CLI: bb, BB_AUTOMATION_ID: "auto_1", BB_PROJECT_ID: "proj_personal", AUTO_UPDATE_PLUGIN_ID: "auto-update", AUTO_UPDATE_ALLOW_MAJOR: options.allowMajor ?? "0" },
     });
     const calls = readFileSync(log, "utf8");
-    return { stdout, exitCode, calls, updated: calls.includes("plugin update"), failed: () => JSON.parse(readFileSync(join(dir, "auto-update-plugin/attempts.json"), "utf8")) };
+    return { stdout, stderr, exitCode, calls, updated: calls.includes("plugin update"), failed: () => JSON.parse(readFileSync(join(dir, "auto-update-plugin/attempts.json"), "utf8")) };
   }
   const entry = pluginUpdate("auto-update", "0.1.0", "0.2.0");
 
@@ -148,24 +149,24 @@ describe("the self-update automation", () => {
     expect(runScript({ listed, entry }).updated).toBe(false);
   });
 
-  it("the script waits for threads, the idle time and other installs, but updates a plugin that does not answer", () => {
-    expect(runScript({ entry, running: 1 }).updated).toBe(false);
-    expect(runScript({ entry, running: 1, status: null }).updated).toBe(false);
-    expect(runScript({ entry, status: { ...ready, idleForMs: 1000 } }).updated).toBe(false);
-    expect(runScript({ entry, status: { ...ready, installing: { id: "codex" } } }).updated).toBe(false);
-    expect(runScript({ entry, status: { ...ready, idleMinutes: 0, runningThreads: 1 } }).updated).toBe(false);
-    expect(runScript({ entry, status: { ...ready, self: { on: false } } }).updated).toBe(false);
-    expect(runScript({ entry, status: null }).updated).toBe(true);
+  it("the script asks the plugin first, and threads only when the plugin does not run", () => {
+    expect(runScript({ entry, answer: { ready: false, reason: "bb is in use" } })).toMatchObject({ updated: false, stdout: expect.stringContaining("in use") });
+    expect(runScript({ entry, answer: {} }).updated).toBe(false);
+    expect(runScript({ entry, answer: "not json" }).updated).toBe(false);
+    const listed = [{ id: "auto-update", enabled: true, status: "error", updateState: {} }];
+    expect(runScript({ listed, entry, answer: "not json" }).updated).toBe(true);
+    expect(runScript({ listed, entry, running: 1 }).updated).toBe(false);
   });
 
-  it("the script tries a version once a day, on three days", () => {
+  it("the script tries a version once a day, on three days, and keeps the reason", () => {
     const first = runScript({ entry, updateFails: true });
     expect(first.exitCode).not.toBe(0);
-    expect(first.failed()).toMatchObject({ version: "commit-0.2.0", days: [expect.any(String)] });
-    const failedDays = ["2020-01-01", "2020-01-02", "2020-01-03"];
-    expect(runScript({ entry, failedDays }).updated).toBe(false);
-    expect(runScript({ entry, failedDays: [new Date().toISOString().slice(0, 10)] }).updated).toBe(false);
-    expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.3.0"), failedDays }).updated).toBe(true);
+    expect(first.failed()).toMatchObject({ version: "commit-0.2.0", days: [expect.any(String)], error: expect.any(String) });
+    const again = runScript({ entry, days: [new Date().toISOString().slice(0, 10)], error: "no network" });
+    expect(again).toMatchObject({ updated: false, stderr: expect.stringContaining("no network") });
+    const days = ["2020-01-01", "2020-01-02", "2020-01-03"];
+    expect(runScript({ entry, days }).updated).toBe(false);
+    expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.3.0"), days }).updated).toBe(true);
   });
 
   it("the script deletes its automation after an uninstall", () => {

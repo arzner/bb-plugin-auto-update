@@ -72,7 +72,7 @@ export async function start(settings: Record<string, string | number | boolean>,
     list: async () => [...jobs.values()],
     get: async ({ jobId }: { jobId: string }) => {
       const found = jobs.get(jobId);
-      if (found === undefined) throw new Error("unknown job");
+      if (found === undefined) throw Object.assign(new Error("unknown job"), { status: 404 });
       return found;
     },
   };

@@ -183,6 +183,63 @@ describe("an install never surprises", () => {
     expect((await engine.snapshot()).held[0]?.reason).toContain("no such machine");
   });
 
+  it("keeps holding while bb does not answer, also when the start was not confirmed", async () => {
+    const answers: (() => object)[] = [
+      () => { throw new Error("connection lost"); },
+      () => ({ id: "j", pluginId: "one", state: "running" }),
+      () => { throw Object.assign(new Error("restarting"), { status: 503 }); },
+      () => ({ id: "j", state: "completed", result: { outcome: "updated", to: { version: "commit-1.1.0", label: "1.1.0" } } }),
+    ];
+    const holding: boolean[] = [];
+    const next = async () => { holding.push(world.engine.holding); return answers.shift()!(); };
+    const world = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+      plugins: {
+        experimental_startUpdate: async () => { throw new Error("connection lost"); },
+        experimental_updateJobs: { list: async () => [await next()], get: next },
+      },
+    });
+    await world.engine.check();
+    await world.engine.tick();
+    expect(holding).toEqual([true, true, true, true]);
+    expect(await world.engine.history()).toMatchObject([{ outcome: "updated" }]);
+  });
+
+  it("does not blame its version for an update to another one", async () => {
+    const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+      plugins: { applyUpdate: async () => ({ outcome: "rolled-back", to: { version: "commit-2.0.0", label: "2.0.0" } }) },
+    });
+    await engine.check();
+    await engine.tick();
+    expect(await engine.history()).toEqual([]);
+    expect((await engine.check()).pending).toHaveLength(1);
+  });
+
+  it("asks bb to look at waiting messages only when it held some", async () => {
+    const { engine, bb } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] });
+    const recheck = vi.spyOn(bb.experimental_hooks, "recheck");
+    await engine.check();
+    engine.noteDispatch();
+    await engine.tick();
+    expect(recheck).not.toHaveBeenCalled();
+  });
+
+  it("holds messages for the self-update script only when it may install", async () => {
+    const { engine, settings, state, advance } = await engineFor({ selfUpdate: true }, {});
+    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("in use");
+    advance(15 * MINUTE);
+    expect(await engine.prepareSelfUpdate("0.1.0", "1.0.0")).toContain("major");
+    expect(await engine.prepareSelfUpdate("0.1.0", "next")).toContain("major");
+    expect(engine.holding).toBe(false);
+    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toBeNull();
+    expect(engine.holding).toBe(true);
+    advance(3 * MINUTE);
+    expect(engine.holding).toBe(false);
+    state.running = [{ id: "t", hostId: null }];
+    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("in use");
+    settings.selfUpdate = false;
+    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("off");
+  });
+
   it("applies a setting that changes during a check or between two installs", async () => {
     const world = await engineFor({ pluginUpdates: "all", allowMajor: true, idleMinutes: 0 }, { updates: two }, {
       plugins: { applyUpdate: async () => { world.settings.allowMajor = false; world.engine.settingsChanged(); return { applied: true, outcome: "updated" }; } },
@@ -261,15 +318,17 @@ describe("failures", () => {
       const answers = [{ state: "running" }, job];
       const get = async () => {
         const next = answers.length > 1 ? answers.shift() : answers[0];
-        if (next === null) throw new Error("unknown job");
+        if (next === null) throw Object.assign(new Error("unknown job"), { status: 404 });
         return next;
       };
-      const { engine, bb } = await engineFor({}, {}, { plugins: { experimental_updateJobs: { get, list: async () => [] } } });
+      const { engine, bb } = await engineFor({}, {}, {
+        plugins: { experimental_updateJobs: { get, list: async () => [] }, checkUpdates: async () => [{ id: "one", outcome: "current", installed: { version: "c" } }] },
+      });
       await bb.storage.kv.set("state", { inFlight, failures });
       await engine.recover(new AbortController().signal);
       return { entry: (await engine.history())[0], state: await bb.storage.kv.get<{ failures: object; inFlight: unknown }>("state") };
     };
-    expect((await recovered({ state: "completed", result: { outcome: "updated" } })).entry).toMatchObject({ outcome: "updated" });
+    expect((await recovered({ state: "completed", result: { outcome: "updated", to: { version: "c", label: "1.0.0" } } })).entry).toMatchObject({ outcome: "updated" });
     expect((await recovered(null)).entry).toMatchObject({ outcome: "updated" });
     const twice = { "plugin:one": { version: "c", attempts: 2, final: false } };
     const failed = await recovered({ state: "failed", error: "no network" }, twice);

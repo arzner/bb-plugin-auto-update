@@ -60,6 +60,7 @@ bb auto-update history
 - Plugins below 1.0 have no major versions to hold back, so 0.1 to 0.2 installs automatically if the range allows it.
 - Built-in plugins update with bb. Turn that on with `bb updates app auto on`.
 - This plugin can update itself only when it was installed from the marketplace or a git version range, not from a local folder.
+- If this plugin runs but no longer answers, its script does not update it. Use `bb plugin update auto-update`.
 - The self-update script uses the RPC methods of bb's Automations plugin, which bb does not document. If they change, `bb auto-update status` shows the problem.
 
 ## Development

@@ -64,7 +64,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.events.on("thread.idle", () => engine.noteActivity());
   bb.events.on("thread.failed", () => engine.noteActivity());
   bb.experimental_hooks.on("message.dispatch", () => {
-    if (engine.holding) return { action: "wait", reason: "Installing updates", recheckAt: Date.now() + TICK_MS };
+    if (engine.holding) {
+      engine.noteHeld();
+      return { action: "wait", reason: "Installing updates", recheckAt: Date.now() + TICK_MS };
+    }
     engine.noteDispatch();
     return { action: "proceed" };
   });
@@ -159,6 +162,18 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             const text = snapshot.pending.length === 0 ? "Nothing to install." : next;
             const current2 = await status();
             return { exitCode: 0, stdout: options.json ? JSON.stringify(current2, null, 2) : `${text}\n${statusText(current2)}` };
+          },
+        }),
+        "prepare-self-update": cliCommand({
+          summary: "Used by the self-update script: hold messages for the update, or say why it has to wait",
+          options: {
+            from: { type: "string", description: "Installed version", required: true },
+            to: { type: "string", description: "New version", required: true },
+            json: JSON_OPTION,
+          },
+          async run({ options }) {
+            const reason = await engine.prepareSelfUpdate(options.from, options.to);
+            return { exitCode: 0, stdout: options.json ? JSON.stringify({ ready: reason === null, reason }) : (reason ?? "Ready; messages are held for three minutes.") };
           },
         }),
         history: cliCommand({

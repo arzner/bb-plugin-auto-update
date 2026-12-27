@@ -14,8 +14,8 @@ const MAX_HOLD_MS = 20 * 60_000;
  * it, up to ten seconds each, before its thread counts as running.
  */
 const DISPATCH_SETTLE_MS = 60_000;
-/** Polls without an answer before an install job counts as lost, for example after bb restarted. */
-const MAX_LOST_POLLS = 30;
+/** How long the self-update script may hold messages; a reload of this plugin ends the hold earlier. */
+const SELF_UPDATE_HOLD_MS = 3 * 60_000;
 const DETAIL_LIMIT = 500;
 const HISTORY_LIMIT = 100;
 const STATE_KEY = "state";
@@ -106,6 +106,11 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function httpStatus(error: unknown): number | undefined {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : undefined;
+}
+
 export function majorOf(version: string): number | null {
   const match = /^v?(\d+)\.\d+\.\d+/u.exec(version);
   return match === null ? null : Number(match[1]);
@@ -141,6 +146,8 @@ export class Engine {
   private lastBusyAt: number;
   private nextCheckAt: number;
   private holdUntil = 0;
+  private selfUpdateUntil = 0;
+  private heldMessages = false;
   private lastDispatchAt = -Infinity;
   private request: Request | null = null;
   /** Counts settings changes; a list of updates is only valid for the settings it was checked with. */
@@ -162,7 +169,37 @@ export class Engine {
 
   /** True while an update installs; new turns wait so they never start on a half-replaced CLI. */
   get holding(): boolean {
-    return this.now() < this.holdUntil;
+    return this.now() < Math.max(this.holdUntil, this.selfUpdateUntil);
+  }
+
+  noteHeld(): void {
+    this.heldMessages = true;
+  }
+
+  /**
+   * The self-update script asks right before it installs. Null: go ahead,
+   * messages are held; otherwise the reason to wait.
+   */
+  prepareSelfUpdate(from: string, to: string): Promise<string | null> {
+    return this.serialize(async () => {
+      this.selfUpdateUntil = this.now() + SELF_UPDATE_HOLD_MS;
+      const reason = await this.selfUpdateBlock(from, to);
+      if (reason !== null) {
+        this.selfUpdateUntil = 0;
+        await this.release();
+      }
+      return reason;
+    });
+  }
+
+  private async selfUpdateBlock(from: string, to: string): Promise<string | null> {
+    const settings = await this.options.getSettings();
+    if (!settings.selfUpdate) return "self-update is turned off";
+    const [before, after] = [majorOf(from), majorOf(to)];
+    if (!settings.allowMajor && (before === null || after === null || after > before)) return `${to} is a new major version`;
+    if ((await this.read()).inFlight !== null) return "another update is installing";
+    if (this.now() - this.lastDispatchAt < DISPATCH_SETTLE_MS || !(await this.isIdle())) return "bb is in use";
+    return null;
   }
 
   /** A message passed the hook, so a turn is about to start. */
@@ -216,30 +253,54 @@ export class Engine {
     return this.serialize(async () => {
       const update = (await this.read()).inFlight;
       if (update === null) return;
+      let result: HistoryEntry | null = null;
       try {
         this.holdUntil = this.now() + MAX_HOLD_MS;
-        const result = await this.attempt(update, async () => update.jobId ?? (await this.findJob(update)));
+        result = await this.attempt(update, async () => update.jobId ?? (await this.findJob(update)));
         if (this.stopped) return;
         await this.finish(update, result);
-        if (result !== null) await this.notify([result]);
       } finally {
         await this.release();
       }
+      if (result !== null) await this.notify([result]);
     });
   }
 
+  /** Null only when bb answered that no such install runs. */
   private async findJob(update: Update): Promise<string | null> {
     if (update.kind === "plugin") {
-      const jobs = await this.bb.sdk.plugins.experimental_updateJobs.list();
+      const jobs = await this.untilAnswered(() => this.bb.sdk.plugins.experimental_updateJobs.list());
       return jobs.find((job) => job.pluginId === update.id && (job.state === "queued" || job.state === "running"))?.id ?? null;
     }
-    const jobs = await this.bb.sdk.hosts.experimental_providerCliInstallJobs.list({ hostId: update.hostId! });
+    const jobs = await this.untilAnswered(() => this.bb.sdk.hosts.experimental_providerCliInstallJobs.list({ hostId: update.hostId! }));
     return jobs.find((job) => job.provider === update.id && job.state === "running")?.id ?? null;
   }
 
-  private async installedVersion(update: Update): Promise<string | null> {
-    if (update.kind === "plugin") return (await this.bb.sdk.plugins.list()).plugins.find((plugin) => plugin.id === update.id)?.version ?? null;
+  /** Repeats a request while the connection or the server fails: an install may still be running. */
+  private async untilAnswered<T>(ask: () => Promise<T>): Promise<T> {
+    const deadline = this.now() + MAX_HOLD_MS;
+    for (;;) {
+      try {
+        return await ask();
+      } catch (error) {
+        if ((httpStatus(error) ?? 500) < 500 || this.stopped || this.now() > deadline) throw error;
+        await this.pause();
+      }
+    }
+  }
+
+  private pause(): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, this.options.pollMs ?? 1000));
+  }
+
+  private async cliVersion(update: Update): Promise<string | null> {
     return (await this.bb.sdk.hosts.providerCliStatus({ hostId: update.hostId!, refresh: true }))[update.id]?.currentVersion ?? null;
+  }
+
+  private async isInstalled(update: Update): Promise<boolean> {
+    if (update.kind === "cli") return (await this.cliVersion(update)) === update.version;
+    const checked = await this.bb.sdk.plugins.checkUpdates({ pluginId: update.id });
+    return checked.find((entry) => entry.id === update.id)?.installed.version === update.version;
   }
 
   async tick(): Promise<void> {
@@ -368,6 +429,7 @@ export class Engine {
         for (const update of (await this.read()).pending) {
           const requested = this.request?.updates.has(releaseKey(update)) === true;
           const force = requested && this.request!.force;
+          if (this.now() < this.selfUpdateUntil) break;
           if (!requested && !(await this.isIdle())) continue;
           // Hold new messages first, then look again. A message that passed the
           // hook just before may still start a turn, so that defers the install.
@@ -439,15 +501,26 @@ export class Engine {
 
   private async release(): Promise<void> {
     this.holdUntil = 0;
-    if (!this.stopped) await this.bb.experimental_hooks.recheck("message.dispatch");
+    // Only when messages wait: a recheck also re-asks for those that other plugins hold.
+    if (this.stopped || !this.heldMessages) return;
+    this.heldMessages = false;
+    await this.bb.experimental_hooks.recheck("message.dispatch");
   }
 
   private async startJob(update: Update): Promise<string> {
-    const job =
-      update.kind === "plugin"
-        ? await this.bb.sdk.plugins.experimental_startUpdate({ pluginId: update.id, expectedVersion: update.version })
-        : await this.bb.sdk.hosts.experimental_startProviderCliInstall({ hostId: update.hostId!, provider: update.id, actionKind: "update" });
-    return job.id;
+    try {
+      const job =
+        update.kind === "plugin"
+          ? await this.bb.sdk.plugins.experimental_startUpdate({ pluginId: update.id, expectedVersion: update.version })
+          : await this.bb.sdk.hosts.experimental_startProviderCliInstall({ hostId: update.hostId!, provider: update.id, actionKind: "update" });
+      return job.id;
+    } catch (error) {
+      // Without a clear refusal the install may have started and only the answer got lost.
+      if ((httpStatus(error) ?? 500) < 500) throw error;
+      const started = await this.findJob(update);
+      if (started === null) throw error;
+      return started;
+    }
   }
 
   /** Waits for the install and says how it ended; null when there was nothing to do any more. */
@@ -469,32 +542,35 @@ export class Engine {
 
   /** Polls a job until it ends. Null when bb no longer knows it or this plugin stops. */
   private async follow<T extends { state: string }>(get: () => Promise<T>): Promise<T | null> {
-    let lost = 0;
-    while (!this.stopped && lost < MAX_LOST_POLLS) {
+    while (!this.stopped) {
       try {
-        const job = await get();
+        const job = await this.untilAnswered(get);
         if (job.state !== "queued" && job.state !== "running") return job;
-        lost = 0;
-      } catch {
-        lost += 1;
+      } catch (error) {
+        if (httpStatus(error) === 404 || this.stopped) return null;
+        throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, this.options.pollMs ?? 1000));
+      await this.pause();
     }
     return null;
   }
 
-  /** The job is lost, so only the installed version can tell. */
+  /** The job is gone, so only the installed version can tell. */
   private async lookUp(update: Update): Promise<HistoryEntry> {
-    const version = await this.installedVersion(update).catch(() => null);
-    if (version === update.to) return this.entry(update, "updated", null);
+    if (await this.isInstalled(update).catch(() => false)) return this.entry(update, "updated", null);
     return this.entry(update, "interrupted", "bb or this plugin restarted during the update; the next check looks again");
   }
 
   private pluginResult(update: Update, job: PluginJob): HistoryEntry | null {
     if (job.state === "failed") throw new Error(job.error);
     if (job.state !== "completed") throw new Error("the update did not finish");
-    const { outcome, detail } = job.result;
+    const { outcome, detail, to } = job.result;
     if (outcome === "current") return null;
+    // bb joins an update that the user started, possibly to another version.
+    if (to !== undefined && to.version !== update.version) {
+      this.nextCheckAt = this.now();
+      return outcome === "updated" ? this.entry({ ...update, to: to.label }, "updated", null) : null;
+    }
     return this.entry(update, outcome, outcome === "rolled-back" ? (detail ?? null) : null);
   }
 
@@ -508,7 +584,7 @@ export class Engine {
       throw new Error(output.trim().split("\n").slice(-3).join(" ") || "the update command failed");
     }
     // The command can succeed without changing the CLI that bb runs.
-    const version = await this.installedVersion(update);
+    const version = await this.cliVersion(update);
     if (version === null) throw new Error("the CLI does not start after the update");
     if (version === update.from) throw new Error(`the update command finished, but ${update.from} is still installed`);
     return this.entry({ ...update, to: version }, "updated", null);
