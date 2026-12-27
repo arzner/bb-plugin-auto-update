@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 
 import type { rpcContract, Status } from "./contract.js";
@@ -32,11 +32,17 @@ function Updates() {
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
+  const latest = useRef(0);
   const load = useCallback(async () => {
+    const request = ++latest.current;
     try {
-      setData(await rpc.call("status"));
+      const next = await rpc.call("status");
+      // A slow, older answer must not replace a newer one.
+      if (request !== latest.current) return;
+      setData(next);
       setError(null);
     } catch (cause) {
+      if (request !== latest.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   }, [rpc]);

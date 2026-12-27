@@ -7,8 +7,11 @@ export const CHECK_INTERVAL_MS = 60 * 60_000;
 export const FIRST_CHECK_MS = 30_000;
 /** Attempts per version when an update fails without a rollback, for example on a network error. */
 export const MAX_ATTEMPTS = 3;
-/** bb stops a CLI install after 15 minutes; messages are never held longer than this per update. */
-const INSTALL_TIMEOUT_MS = 16 * 60_000;
+/** An install that takes longer keeps the next ones waiting, but no longer holds messages. */
+const MAX_HOLD_MS = 20 * 60_000;
+/** bb starts a turn shortly after its message passed the hook; until then the thread does not count as running. */
+const DISPATCH_SETTLE_MS = 10_000;
+const DETAIL_LIMIT = 500;
 const HISTORY_LIMIT = 100;
 const STATE_KEY = "state";
 const HISTORY_KEY = "history";
@@ -77,6 +80,14 @@ export interface Snapshot {
   idleForMs: number;
 }
 
+/** A manual install covers exactly the versions that were waiting when it was asked for. */
+interface Request {
+  updates: Set<string>;
+  force: boolean;
+}
+
+type PluginEntry = Awaited<ReturnType<BbPluginApi["sdk"]["plugins"]["list"]>>["plugins"][number];
+
 export interface EngineOptions {
   bb: BbPluginApi;
   getSettings: () => Promise<Settings>;
@@ -98,13 +109,20 @@ export function isMajorUpdate(from: string, to: string): boolean {
   return before !== null && after !== null && after > before;
 }
 
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`no result after ${Math.round(ms / 60_000)} minutes`)), ms);
-  });
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+function pluginBlock(settings: Settings, plugin: PluginEntry | undefined, update: Update, retry: boolean): string {
+  if (plugin === undefined) return "the plugin is not installed";
+  if (!plugin.enabled) return "the plugin is disabled";
+  if (!settings.allowMajor && isMajorUpdate(update.from, update.to)) return "new major version; install it yourself";
+  if (!retry && plugin.updateState?.lastFailure?.version === update.version) return "this version failed to start and was rolled back";
+  return "";
 }
+
+function failureBlock(failure: Failure | undefined, update: Update, retry: boolean): string {
+  if (retry || failure === undefined || failure.version !== update.version || !failure.final) return "";
+  return "this version failed to install; waiting for a newer one";
+}
+
+const releaseKey = (update: Update): string => `${update.key}@${update.version}`;
 
 export class Engine {
   private readonly bb: BbPluginApi;
@@ -113,8 +131,12 @@ export class Engine {
   private lastBusyAt: number;
   private nextCheckAt: number;
   private holdUntil = 0;
-  private skipIdleWait = false;
-  private ignoreThreads = false;
+  private lastDispatchAt = -Infinity;
+  private request: Request | null = null;
+  /** Counts settings changes; a list of updates is only valid for the settings it was checked with. */
+  private settingsVersion = 0;
+  private checkedVersion = -1;
+  private signal: AbortSignal | undefined;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: EngineOptions) {
@@ -133,14 +155,22 @@ export class Engine {
     return this.now() < this.holdUntil;
   }
 
-  requestCheck(): void {
+  /** A message passed the hook, so a turn is about to start. */
+  noteDispatch(): void {
+    this.lastDispatchAt = this.now();
+    this.noteActivity();
+  }
+
+  /** The list of updates and a manual request belong to the old settings. */
+  settingsChanged(): void {
+    this.settingsVersion += 1;
+    this.request = null;
     this.nextCheckAt = this.now();
   }
 
-  /** Install without the idle wait; with `force`, also while threads run. */
-  requestInstall(force: boolean): void {
-    this.skipIdleWait = true;
-    this.ignoreThreads = force;
+  /** Install these updates without the idle wait; with `force`, also while threads run. */
+  requestInstall(updates: Update[], force: boolean): void {
+    this.request = updates.length === 0 ? null : { updates: new Set(updates.map(releaseKey)), force };
   }
 
   async history(): Promise<HistoryEntry[]> {
@@ -150,48 +180,90 @@ export class Engine {
   async snapshot(): Promise<Snapshot> {
     const state = await this.read();
     const runningThreads = await this.countRunning();
+    const current = this.listIsCurrent;
     return {
       lastCheckAt: state.lastCheckAt,
-      problems: state.problems,
-      pending: state.pending,
-      held: state.held,
+      problems: current ? state.problems : [],
+      pending: current ? state.pending : [],
+      held: current ? state.held : [],
       installing: state.inFlight,
       runningThreads,
       idleForMs: runningThreads > 0 ? 0 : Math.max(0, this.now() - this.lastBusyAt),
     };
   }
 
-  /** An update that was running when this plugin or bb stopped has an unknown outcome. */
-  async recover(): Promise<void> {
-    const state = await this.read();
-    if (state.inFlight === null) return;
-    await this.record([
-      this.entry(state.inFlight, "interrupted", "bb or this plugin restarted during the update; the next check looks again"),
-    ]);
-    await this.write({ ...state, inFlight: null });
+  private get listIsCurrent(): boolean {
+    return this.checkedVersion === this.settingsVersion;
   }
 
-  async tick(signal?: AbortSignal): Promise<void> {
-    const running = await this.countRunning();
-    const settings = await this.options.getSettings();
-    if (settings.pluginUpdates === "off" && !settings.cliUpdates && !settings.selfUpdate) return;
-    if (this.now() >= this.nextCheckAt) await this.check();
-    const { pending } = await this.read();
-    if (pending.length === 0) {
-      this.skipIdleWait = false;
-      this.ignoreThreads = false;
-      return;
+  private get stopped(): boolean {
+    return this.signal?.aborted === true;
+  }
+
+  /** bb finishes an install even when this plugin or its connection goes away, so look what became of it. */
+  recover(signal: AbortSignal): Promise<void> {
+    this.signal = signal;
+    return this.serialize(async () => {
+      const update = (await this.read()).inFlight;
+      if (update === null) return;
+      try {
+        this.holdUntil = this.now() + MAX_HOLD_MS;
+        while (!this.stopped && (await this.jobRunning(update))) await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (this.stopped) return;
+        const updated = (await this.installedVersion(update)) === update.to;
+        await this.write({ ...(await this.read()), inFlight: null });
+        await this.record(
+          updated
+            ? this.entry(update, "updated", null)
+            : this.entry(update, "interrupted", "bb or this plugin restarted during the update; the next check looks again"),
+        );
+      } catch (error) {
+        this.bb.log.warn(`Could not find out how the update of ${update.name} ended: ${message(error)}`);
+        if (!this.stopped) await this.write({ ...(await this.read()), inFlight: null });
+      } finally {
+        await this.release();
+      }
+    });
+  }
+
+  private async jobRunning(update: Update): Promise<boolean> {
+    if (update.kind === "plugin") {
+      const jobs = await this.bb.sdk.plugins.experimental_updateJobs.list();
+      return jobs.some((job) => job.pluginId === update.id && (job.state === "queued" || job.state === "running"));
     }
-    const idle = this.now() - this.lastBusyAt >= settings.idleMinutes * 60_000;
-    if (this.ignoreThreads || (running === 0 && (idle || this.skipIdleWait))) await this.install(signal);
+    const jobs = await this.bb.sdk.hosts.experimental_providerCliInstallJobs.list({ hostId: update.hostId! });
+    return jobs.some((job) => job.provider === update.id && job.state === "running");
+  }
+
+  private async installedVersion(update: Update): Promise<string | null> {
+    if (update.kind === "plugin") return (await this.bb.sdk.plugins.list()).plugins.find((plugin) => plugin.id === update.id)?.version ?? null;
+    return (await this.bb.sdk.hosts.providerCliStatus({ hostId: update.hostId!, refresh: true }))[update.id]?.currentVersion ?? null;
+  }
+
+  async tick(): Promise<void> {
+    const before = await this.options.getSettings();
+    // Looked up even when everything is off: it keeps the idle time right.
+    await this.countRunning();
+    if (before.pluginUpdates === "off" && !before.cliUpdates && !before.selfUpdate) return;
+    if (this.now() >= this.nextCheckAt) await this.check();
+    if (!this.listIsCurrent || this.stopped) return;
+    const { pending } = await this.read();
+    const request = this.request;
+    if (request !== null && !pending.some((update) => request.updates.has(releaseKey(update)))) this.request = null;
+    if (pending.length === 0) return;
+    const { idleMinutes } = await this.options.getSettings();
+    const running = await this.countRunning();
+    const idle = running === 0 && this.now() - this.lastBusyAt >= idleMinutes * 60_000;
+    if (idle || (this.request !== null && (this.request.force || running === 0))) await this.install(idle);
   }
 
   check(options: { retryFailed?: boolean } = {}): Promise<Snapshot> {
     return this.serialize(async () => {
       this.nextCheckAt = this.now() + CHECK_INTERVAL_MS;
+      const settingsVersion = this.settingsVersion;
+      const retry = options.retryFailed === true;
       const settings = await this.options.getSettings();
       const state = await this.read();
-      const failures = options.retryFailed === true ? {} : state.failures;
       const found: Held[] = [];
       const problems: string[] = [];
       let ownVersion = state.ownVersion;
@@ -200,9 +272,7 @@ export class Engine {
       const own = installed.find((plugin) => plugin.id === this.bb.pluginId);
       if (own !== undefined) {
         if (ownVersion !== null && ownVersion !== own.version) {
-          await this.record([
-            { at: this.now(), kind: "self", name: own.name ?? own.id, from: ownVersion, to: own.version, outcome: "updated", detail: null },
-          ]);
+          await this.record({ at: this.now(), kind: "self", name: own.name ?? own.id, from: ownVersion, to: own.version, outcome: "updated", detail: null });
         }
         ownVersion = own.version;
       }
@@ -212,6 +282,9 @@ export class Engine {
           for (const entry of await this.bb.sdk.plugins.checkUpdates()) {
             if (settings.selfUpdate && entry.id === this.bb.pluginId && entry.outcome === "pinned") {
               problems.push("This plugin cannot update itself: it was installed from a local folder or pinned to one version");
+            }
+            if (settings.selfUpdate && entry.id === this.bb.pluginId && entry.outcome === "unavailable") {
+              problems.push(`This plugin: ${entry.detail ?? "could not check for updates"}`);
             }
             const plugin = installed.find((candidate) => candidate.id === entry.id);
             if (entry.id === this.bb.pluginId || plugin === undefined || !pluginSelected(settings, entry.id)) continue;
@@ -229,13 +302,7 @@ export class Engine {
               to: entry.candidate.label,
               version: entry.candidate.version,
             };
-            let reason = "";
-            if (!plugin.enabled) reason = "the plugin is disabled";
-            else if (!settings.allowMajor && isMajorUpdate(update.from, update.to)) reason = "new major version; install it yourself";
-            else if (options.retryFailed !== true && plugin.updateState?.lastFailure?.version === update.version) {
-              reason = "this version failed to start and was rolled back";
-            }
-            found.push({ ...update, reason });
+            found.push({ ...update, reason: pluginBlock(settings, plugin, update, retry) });
           }
         } catch (error) {
           problems.push(`Plugins: ${message(error)}`);
@@ -277,98 +344,122 @@ export class Engine {
       const pending: Update[] = [];
       const held: Held[] = [];
       for (const { reason, ...update } of found) {
-        const failure = failures[update.key];
-        const failed = failure !== undefined && failure.version === update.version && failure.final;
-        const why = reason !== "" ? reason : failed ? "this version failed to install; waiting for a newer one" : "";
+        const why = reason !== "" ? reason : failureBlock(state.failures[update.key], update, retry);
         if (why === "") pending.push(update);
         else held.push({ ...update, reason: why });
       }
-      await this.write({ ...state, lastCheckAt: this.now(), problems, pending, held, failures, ownVersion });
+      if (!this.stopped) {
+        await this.write({ ...state, lastCheckAt: this.now(), problems, pending, held, ownVersion });
+        this.checkedVersion = settingsVersion;
+      }
       return this.snapshot();
     });
   }
 
-  private install(signal?: AbortSignal): Promise<void> {
+  /** `idle`: everything that waits may install. Otherwise only what was asked for. */
+  private install(idle: boolean): Promise<void> {
     return this.serialize(async () => {
-      const force = this.ignoreThreads;
       const results: HistoryEntry[] = [];
       try {
         for (const update of (await this.read()).pending) {
-          if (signal?.aborted === true) break;
-          // Hold new turns first, then look again: nothing can start in between.
-          this.holdUntil = this.now() + INSTALL_TIMEOUT_MS;
-          if (!force && (await this.countRunning()) > 0) break;
-          const settings = await this.options.getSettings();
-          const selected = update.kind === "plugin" ? pluginSelected(settings, update.id) : cliSelected(settings, update.id);
-          await this.write({
-            ...(await this.read()),
-            pending: (await this.read()).pending.filter((other) => other.key !== update.key),
-            inFlight: selected ? update : null,
-          });
-          if (!selected) continue;
-          const result = await this.apply(update);
+          const requested = this.request?.updates.has(releaseKey(update)) === true;
+          const force = requested && this.request!.force;
+          if (!idle && !requested) continue;
+          // Hold new messages first, then look again. A message that passed the
+          // hook just before may still start a turn, so that defers the install.
+          this.holdUntil = this.now() + MAX_HOLD_MS;
+          if (!force && (this.now() - this.lastDispatchAt < DISPATCH_SETTLE_MS || (await this.countRunning()) > 0)) break;
+          const blocked = await this.recheck(update, force);
+          if (!this.listIsCurrent || this.stopped) break;
           const state = await this.read();
-          const { [update.key]: previous, ...failures } = state.failures;
-          if (result.outcome !== "updated") {
-            const attempts = (previous?.version === update.version ? previous.attempts : 0) + 1;
-            failures[update.key] = {
-              version: update.version,
-              attempts,
-              final: result.outcome === "rolled-back" || attempts >= MAX_ATTEMPTS,
-            };
+          const pending = state.pending.filter((other) => other.key !== update.key);
+          if (blocked !== null) {
+            await this.write({ ...state, pending, held: blocked === "" ? state.held : [...state.held, { ...update, reason: blocked }] });
+            continue;
           }
-          await this.write({ ...state, failures, inFlight: null });
-          await this.record([result]);
-          results.push(result);
+          await this.write({ ...state, pending, inFlight: update });
+          if (this.stopped) break;
+          const result = await this.apply(update);
+          // After a reload the new instance finds out what became of it (`recover`).
+          if (this.stopped) return;
+          await this.finish(update, result);
+          if (result !== null) results.push(result);
         }
       } finally {
-        this.holdUntil = 0;
-        if ((await this.read()).pending.length === 0) {
-          this.skipIdleWait = false;
-          this.ignoreThreads = false;
-        }
-        await this.bb.experimental_hooks.recheck("message.dispatch");
+        await this.release();
       }
       await this.notify(results);
     });
   }
 
-  private async apply(update: Update): Promise<HistoryEntry> {
+  /** Things can change between the check and the install. Null: install it; "": drop it; else the reason to hold it. */
+  private async recheck(update: Update, retry: boolean): Promise<string | null> {
+    const settings = await this.options.getSettings();
+    const failed = failureBlock((await this.read()).failures[update.key], update, retry);
+    if (failed !== "") return failed;
+    if (update.kind === "plugin") {
+      if (!pluginSelected(settings, update.id)) return "";
+      const plugin = (await this.bb.sdk.plugins.list()).plugins.find((candidate) => candidate.id === update.id);
+      return pluginBlock(settings, plugin, update, retry) || null;
+    }
+    if (!cliSelected(settings, update.id)) return "";
+    // `installProviderCli` takes no version, so a newer release goes through a new check.
+    const cli = (await this.bb.sdk.hosts.providerCliStatus({ hostId: update.hostId!, refresh: true }))[update.id];
+    if (cli?.needsUpdate === true && cli.latestVersion === update.version) return null;
+    if (cli?.needsUpdate === true) this.nextCheckAt = this.now();
+    return "";
+  }
+
+  private async finish(update: Update, result: HistoryEntry | null): Promise<void> {
+    const state = await this.read();
+    const { [update.key]: previous, ...failures } = state.failures;
+    let held = state.held;
+    if (result !== null && result.outcome !== "updated") {
+      const attempts = (previous?.version === update.version ? previous.attempts : 0) + 1;
+      const failure = { version: update.version, attempts, final: result.outcome === "rolled-back" || attempts >= MAX_ATTEMPTS };
+      failures[update.key] = failure;
+      if (failure.final) held = [...held, { ...update, reason: failureBlock(failure, update, false) }];
+    }
+    await this.write({ ...state, held, failures, inFlight: null });
+    if (result !== null) await this.record(result);
+  }
+
+  private async release(): Promise<void> {
+    this.holdUntil = 0;
+    if (!this.stopped) await this.bb.experimental_hooks.recheck("message.dispatch");
+  }
+
+  /** Null when there was nothing to do any more. */
+  private async apply(update: Update): Promise<HistoryEntry | null> {
     this.bb.log.info(`Updating ${update.name} ${update.from} -> ${update.to}`);
     try {
       return update.kind === "plugin" ? await this.applyPlugin(update) : await this.applyCli(update);
     } catch (error) {
-      this.bb.log.warn(`Updating ${update.name} to ${update.to} failed: ${message(error)}`);
+      if (!this.stopped) this.bb.log.warn(`Updating ${update.name} to ${update.to} failed: ${message(error)}`);
       return this.entry(update, "failed", message(error));
     }
   }
 
-  private async applyPlugin(update: Update): Promise<HistoryEntry> {
-    const result = await withTimeout(
-      this.bb.sdk.plugins.applyUpdate({ pluginId: update.id, expectedVersion: update.version }),
-      INSTALL_TIMEOUT_MS,
-    );
-    if (result.outcome === "rolled-back") return this.entry(update, "rolled-back", result.detail ?? null);
-    return this.entry(update, "updated", null);
+  private async applyPlugin(update: Update): Promise<HistoryEntry | null> {
+    const result = await this.bb.sdk.plugins.applyUpdate({ pluginId: update.id, expectedVersion: update.version });
+    if (result.outcome === "current") return null;
+    return this.entry(update, result.outcome, result.outcome === "rolled-back" ? (result.detail ?? null) : null);
   }
 
   private async applyCli(update: Update): Promise<HistoryEntry> {
     const hostId = update.hostId!;
-    const events = await withTimeout(
-      this.bb.sdk.hosts.installProviderCli({ hostId, provider: update.id, actionKind: "update" }),
-      INSTALL_TIMEOUT_MS,
-    );
+    const events = await this.bb.sdk.hosts.installProviderCli({ hostId, provider: update.id, actionKind: "update" });
     const last = events.at(-1);
     if (last?.type === "error") throw new Error(last.message);
     if (last?.type !== "completed" || !last.success) {
       const output = events.map((event) => (event.type === "output" ? event.text : "")).join("");
-      throw new Error(output.trim().split("\n").slice(-3).join(" ").slice(0, 500) || "the update command failed");
+      throw new Error(output.trim().split("\n").slice(-3).join(" ") || "the update command failed");
     }
     // The command can succeed without changing the CLI that bb runs.
-    const cli = (await this.bb.sdk.hosts.providerCliStatus({ hostId, refresh: true }))[update.id];
-    if (cli === undefined || cli.currentVersion === null) throw new Error("the CLI does not start after the update");
-    if (cli.currentVersion === update.from) throw new Error(`the update command finished, but ${update.from} is still installed`);
-    return this.entry({ ...update, to: cli.currentVersion }, "updated", null);
+    const version = await this.installedVersion(update);
+    if (version === null) throw new Error("the CLI does not start after the update");
+    if (version === update.from) throw new Error(`the update command finished, but ${update.from} is still installed`);
+    return this.entry({ ...update, to: version }, "updated", null);
   }
 
   private async notify(results: HistoryEntry[]): Promise<void> {
@@ -398,11 +489,11 @@ export class Engine {
   }
 
   private entry(update: Update, outcome: HistoryEntry["outcome"], detail: string | null): HistoryEntry {
-    return { at: this.now(), kind: update.kind, name: update.name, from: update.from, to: update.to, outcome, detail };
+    return { at: this.now(), kind: update.kind, name: update.name, from: update.from, to: update.to, outcome, detail: detail?.slice(0, DETAIL_LIMIT) ?? null };
   }
 
-  private async record(entries: HistoryEntry[]): Promise<void> {
-    const history = [...entries.reverse(), ...(await this.history())].slice(0, HISTORY_LIMIT);
+  private async record(entry: HistoryEntry): Promise<void> {
+    const history = [entry, ...(await this.history())].slice(0, HISTORY_LIMIT);
     await this.bb.storage.kv.set(HISTORY_KEY, history);
     this.options.onChange();
   }

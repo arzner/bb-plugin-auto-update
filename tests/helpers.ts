@@ -7,8 +7,9 @@ export interface World {
   updates: object[];
   cli: Record<string, object>;
   running: { id: string; hostId: string | null }[];
-  automations: { id: string; enabled: boolean; execution: { env: Record<string, string>; script: string } }[];
+  automations: { id: string; name: string; enabled: boolean; execution: { env: Record<string, string>; script: string } }[];
   notifications: { title: string; body: string }[];
+  automationsAway: boolean;
 }
 
 export function pluginUpdate(id: string, from: string, to: string) {
@@ -32,12 +33,13 @@ export async function start(settings: Record<string, string | number | boolean>,
     running: [],
     automations: [],
     notifications: [],
+    automationsAway: false,
     ...world,
   };
   const rpc: Record<string, (input: any) => unknown> = {
     automations_list: () => state.automations,
     automations_create: (input) => {
-      const created = { id: `auto_${state.automations.length + 1}`, enabled: true, execution: input.execution };
+      const created = { id: `auto_${state.automations.length + 1}`, name: input.name, enabled: true, execution: input.execution };
       state.automations.push(created);
       return created;
     },
@@ -63,16 +65,21 @@ export async function start(settings: Record<string, string | number | boolean>,
       plugins: {
         list: async () => ({ plugins: state.plugins }),
         checkUpdates: async () => state.updates,
+        experimental_updateJobs: { list: async () => [] },
         applyUpdate: async ({ pluginId }: { pluginId: string }) => {
           state.updates = state.updates.filter((entry) => (entry as { id: string }).id !== pluginId);
           return { applied: true, outcome: "updated" };
         },
-        callRpc: async ({ method, input, outputSchema }: any) => outputSchema.parse(await rpc[method]!(input)),
+        callRpc: async ({ pluginId, method, input, outputSchema }: any) => {
+          if (pluginId === "automations" && state.automationsAway) throw new Error("automations is away");
+          return outputSchema.parse(await rpc[method]!(input));
+        },
         ...sdk.plugins,
       },
       hosts: {
         list: async () => [{ id: "host_1", name: "machine", status: "connected" }],
         providerCliStatus: async () => state.cli,
+        experimental_providerCliInstallJobs: { list: async () => [] },
         installProviderCli: async () => {
           state.cli = { codex: codex("0.181.0", "0.181.0") };
           return [{ type: "completed", provider: "codex", exitCode: 0, signal: null, success: true }];

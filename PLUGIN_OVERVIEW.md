@@ -2,7 +2,7 @@
 
 - **Plugins** update by themselves: all of them, or only the ones you list.
 - **Codex and Claude Code** update on every connected machine, with their own update commands.
-- **Auto Update itself** can update through a daily script in Automations.
+- **Auto Update itself** can update through a nightly script in Automations.
 - A list of what was installed, what is waiting and what is held back, with the reason.
 - A push notification after updates.
 

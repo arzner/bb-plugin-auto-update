@@ -38,11 +38,12 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   const getSettings = (): Promise<Settings> => settings.get();
   const selfUpdate = new SelfUpdate(bb);
   let wake = (): void => {};
+  let selfSynced = false;
   const engine = new Engine({ bb, getSettings, onChange: () => bb.realtime.publish("changed", null) });
 
   async function status(): Promise<Status> {
     const [current, snapshot] = await Promise.all([getSettings(), engine.snapshot()]);
-    const self = current.selfUpdate ? await selfUpdate.status() : { automationId: null, enabled: false, problem: null };
+    const self = await selfUpdate.status(current.selfUpdate);
     return {
       plugins: current.pluginUpdates === "listed" ? `listed (${parseIds(current.pluginIds).join(", ") || "none listed"})` : current.pluginUpdates,
       clis: current.cliUpdates,
@@ -53,41 +54,52 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   }
 
   settings.onChange((next, previous) => {
-    if (next.selfUpdate !== previous.selfUpdate || next.allowMajor !== previous.allowMajor) {
-      void selfUpdate.sync(next).then(() => bb.realtime.publish("changed", null));
-    }
-    engine.requestCheck();
+    if (next.selfUpdate !== previous.selfUpdate || next.allowMajor !== previous.allowMajor) selfSynced = false;
+    engine.settingsChanged();
+    bb.realtime.publish("changed", null);
     wake();
   });
 
   bb.events.on("thread.active", () => engine.noteActivity());
   bb.events.on("thread.idle", () => engine.noteActivity());
   bb.events.on("thread.failed", () => engine.noteActivity());
-  bb.experimental_hooks.on("message.dispatch", () =>
-    engine.holding ? { action: "wait", reason: "Installing updates", recheckAt: Date.now() + TICK_MS } : { action: "proceed" },
-  );
+  bb.experimental_hooks.on("message.dispatch", () => {
+    if (engine.holding) return { action: "wait", reason: "Installing updates", recheckAt: Date.now() + TICK_MS };
+    engine.noteDispatch();
+    return { action: "proceed" };
+  });
 
   bb.background.service("updater", {
     async start(signal) {
-      await engine.recover();
-      let synced = false;
-      while (!signal.aborted) {
+      // bb allows a service five seconds to stop, so an abort does not wait for a running call.
+      const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      const run = async (work: () => Promise<void>) => {
         try {
-          // Automations can load after this plugin, so a failed start is retried.
-          if (!synced) synced = await selfUpdate.sync(await getSettings());
-          await engine.tick(signal);
+          await work();
         } catch (error) {
-          bb.log.warn(`Update run failed: ${error instanceof Error ? error.message : String(error)}`);
+          if (!signal.aborted) bb.log.warn(`Update run failed: ${error instanceof Error ? error.message : String(error)}`);
         }
-        await new Promise<void>((resolve) => {
-          if (signal.aborted) return resolve();
-          const timer = setTimeout(resolve, TICK_MS);
-          wake = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          signal.addEventListener("abort", wake, { once: true });
+      };
+      const step = async () => {
+        // Automations can be missing for a while, so a failed sync is retried.
+        if (!selfSynced) {
+          selfSynced = true;
+          const synced = await selfUpdate.sync(getSettings);
+          if (!synced) selfSynced = false;
+          bb.realtime.publish("changed", null);
+        }
+        if (!signal.aborted) await engine.tick();
+      };
+      await Promise.race([aborted, run(() => engine.recover(signal))]);
+      while (!signal.aborted) {
+        let timer: NodeJS.Timeout | undefined;
+        const woken = new Promise<void>((resolve) => {
+          wake = resolve;
+          timer = setTimeout(resolve, TICK_MS);
         });
+        await Promise.race([aborted, run(step)]);
+        await Promise.race([aborted, woken]);
+        clearTimeout(timer);
       }
     },
   });
@@ -100,8 +112,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       await engine.check();
       return { ok: true as const };
     },
-    install() {
-      engine.requestInstall(false);
+    async install() {
+      engine.requestInstall((await engine.snapshot()).pending, false);
       wake();
       return { ok: true as const };
     },
@@ -132,10 +144,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
               throw new PluginCliError("automatic updates are off", { code: "updates_off", hint: "Run `bb auto-update on clis` or `bb auto-update on plugins`." });
             }
             const snapshot = await engine.check({ retryFailed: options.force === true });
-            if (snapshot.pending.length > 0) {
-              engine.requestInstall(options.force === true);
-              wake();
-            }
+            engine.requestInstall(snapshot.pending, options.force === true);
+            wake();
             const next = options.force === true ? "Installing now." : "Installing as soon as no thread is running.";
             const text = snapshot.pending.length === 0 ? "Nothing to install." : next;
             const current2 = await status();

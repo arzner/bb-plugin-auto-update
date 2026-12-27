@@ -38,7 +38,7 @@ export const SETTINGS = {
   selfUpdate: {
     type: "boolean",
     label: "Update this plugin",
-    description: "Creates a daily script in Automations that updates Auto Update itself. Turning this off deletes the script.",
+    description: "Creates a nightly script in Automations that updates Auto Update itself. Turning this off deletes the script.",
     default: false,
   },
   idleMinutes: {

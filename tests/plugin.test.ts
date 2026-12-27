@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +45,7 @@ describe("the self-update automation", () => {
 
   it("exists exactly while the setting is on", async () => {
     const { harness, state, cli, status } = await start({});
+    const service = harness.behavior.runService("updater");
     await cli("on", "self");
     await vi.waitFor(() => expect(state.automations).toHaveLength(1));
     expect((await status()).self).toMatchObject({ on: true, automationId: "auto_1", problem: null });
@@ -53,6 +54,8 @@ describe("the self-update automation", () => {
     expect(state.automations).toHaveLength(1);
     await cli("off", "self");
     await vi.waitFor(() => expect(state.automations).toHaveLength(0));
+    service.controller.abort();
+    await service.done;
   });
 
   it("reports a problem with Automations without breaking the plugin", async () => {
@@ -63,51 +66,106 @@ describe("the self-update automation", () => {
     await service.done;
   });
 
+  it("retries a failed removal and shows it meanwhile", async () => {
+    const { state, cli, status, harness } = await start(on);
+    const service = harness.behavior.runService("updater");
+    await vi.waitFor(() => expect(state.automations).toHaveLength(1));
+    state.automationsAway = true;
+    await cli("off", "self");
+    await vi.waitFor(async () => expect((await status()).self).toMatchObject({ on: false, problem: expect.stringContaining("away") }));
+    state.automationsAway = false;
+    await harness.behavior.setSettings({ idleMinutes: 5 });
+    await vi.waitFor(() => expect(state.automations).toHaveLength(0));
+    expect((await status()).self.problem).toBeNull();
+    service.controller.abort();
+    await service.done;
+  });
+
+  it("neither adds nor deletes a script when Automations does not say whose it is", async () => {
+    const foreign = { id: "x", name: "Update the Auto Update plugin", enabled: true, execution: undefined as never };
+    const { harness, state, status } = await start(on, { automations: [foreign] });
+    const service = harness.behavior.runService("updater");
+    await vi.waitFor(async () => expect((await status()).self.problem).toContain("did not say"));
+    expect(state.automations).toEqual([foreign]);
+    service.controller.abort();
+    await service.done;
+  });
+
+  it("the service stops at once, also during a slow check", async () => {
+    const { harness } = await start({ cliUpdates: true }, {}, { threads: { listRunning: () => new Promise(() => {}) } });
+    const service = harness.behavior.runService("updater");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    service.controller.abort();
+    await service.done;
+  });
+
+  const ready = { installing: null, idleForMs: 900_000, idleMinutes: 15 };
   /** Runs the real script against a stand-in `bb` that logs its calls. */
-  function runScript(options: { listed?: object[]; entry?: object; allowMajor?: string; installing?: object | null }) {
+  function runScript(options: { listed?: object[]; entry?: object; allowMajor?: string; running?: number; status?: object | null; updateFails?: boolean; failedDays?: string[] }) {
     const dir = mkdtempSync(join(tmpdir(), "self-update-"));
     const log = join(dir, "calls");
     const bb = join(dir, "bb");
-    const listed = options.listed ?? [{ id: "auto-update", enabled: true, updateState: {} }];
+    const status = options.status === undefined ? ready : options.status;
+    const replies: Record<string, string> = {
+      "plugin list --json": JSON.stringify({ plugins: options.listed ?? [{ id: "auto-update", enabled: true, updateState: {} }] }),
+      "plugin outdated --json": JSON.stringify([options.entry ?? {}]),
+      "updates status --json": JSON.stringify({ appUpdate: { runningThreadCount: options.running ?? 0 } }),
+      ...(status === null ? {} : { "auto-update status --json": JSON.stringify(status) }),
+      ...(options.updateFails ? {} : { "plugin update auto-update --yes": "updated" }),
+      "automation delete auto_1 --project proj_personal --yes": "deleted",
+    };
     writeFileSync(log, "");
+    if (options.failedDays) writeFileSync(join(dir, "failed-updates.json"), JSON.stringify({ version: "commit-0.2.0", days: options.failedDays }));
     writeFileSync(
       bb,
       `#!${process.execPath}\nconst args = process.argv.slice(2).join(" ");\nrequire("fs").appendFileSync(${JSON.stringify(log)}, args + "\\n");\n` +
-        `if (args === "plugin list --json") console.log(${JSON.stringify(JSON.stringify({ plugins: listed }))});\n` +
-        `if (args === "plugin outdated --json") console.log(${JSON.stringify(JSON.stringify([options.entry ?? {}]))});\n` +
-        `if (args === "auto-update status --json") ${options.installing === undefined ? "process.exit(1)" : `console.log(${JSON.stringify(JSON.stringify({ installing: options.installing }))})`};\n` +
-        `if (args.startsWith("plugin update")) console.log("updated");\n`,
+        `const reply = ${JSON.stringify(replies)}[args];\nif (reply === undefined) process.exit(1);\nconsole.log(reply);\n`,
     );
     chmodSync(bb, 0o755);
-    const stdout = execFileSync(process.execPath, ["-e", SELF_UPDATE_SCRIPT], {
+    const { stdout, status: exitCode } = spawnSync(process.execPath, ["-e", SELF_UPDATE_SCRIPT], {
+      cwd: dir,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
       env: { BB_CLI: bb, BB_AUTOMATION_ID: "auto_1", BB_PROJECT_ID: "proj_personal", AUTO_UPDATE_PLUGIN_ID: "auto-update", AUTO_UPDATE_ALLOW_MAJOR: options.allowMajor ?? "0" },
     });
-    return { stdout, calls: readFileSync(log, "utf8") };
+    const calls = readFileSync(log, "utf8");
+    return { stdout, exitCode, calls, updated: calls.includes("plugin update"), failed: () => JSON.parse(readFileSync(join(dir, "failed-updates.json"), "utf8")) };
   }
+  const entry = pluginUpdate("auto-update", "0.1.0", "0.2.0");
 
   it("the script updates the plugin and stays silent when there is nothing to do", () => {
-    expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.2.0") }).calls).toContain("plugin update auto-update --yes");
-    expect(runScript({ entry: { id: "auto-update", outcome: "current" } }).stdout).toBe("");
+    expect(runScript({ entry }).updated).toBe(true);
+    expect(runScript({ entry: { id: "auto-update", outcome: "current" } })).toMatchObject({ stdout: "", exitCode: 0 });
+    expect(runScript({ entry: { id: "auto-update", outcome: "unavailable", detail: "no tag" } }).exitCode).not.toBe(0);
   });
 
-  it("the script skips major versions and versions that were rolled back", () => {
+  it("the script skips major versions, unreadable versions and versions that were rolled back", () => {
     const major = pluginUpdate("auto-update", "0.9.0", "1.0.0");
-    expect(runScript({ entry: major }).calls).not.toContain("plugin update");
-    expect(runScript({ entry: major, allowMajor: "1" }).calls).toContain("plugin update");
-    const failed = [{ id: "auto-update", enabled: true, updateState: { lastFailure: { version: "commit-0.2.0" } } }];
-    expect(runScript({ listed: failed, entry: pluginUpdate("auto-update", "0.1.0", "0.2.0") }).calls).not.toContain("plugin update");
+    expect(runScript({ entry: major }).updated).toBe(false);
+    expect(runScript({ entry: major, allowMajor: "1" }).updated).toBe(true);
+    expect(runScript({ entry: pluginUpdate("auto-update", "0.9.0", "next") }).updated).toBe(false);
+    const listed = [{ id: "auto-update", enabled: true, updateState: { lastFailure: { version: "commit-0.2.0" } } }];
+    expect(runScript({ listed, entry }).updated).toBe(false);
   });
 
-  it("the script waits for a running install, but not for a plugin that does not answer", () => {
-    const entry = pluginUpdate("auto-update", "0.1.0", "0.2.0");
-    expect(runScript({ entry, installing: { id: "codex" } }).calls).not.toContain("plugin update");
-    expect(runScript({ entry, installing: null }).calls).toContain("plugin update");
-    expect(runScript({ entry }).calls).toContain("plugin update");
+  it("the script waits for threads, the idle time and other installs, but updates a plugin that does not answer", () => {
+    expect(runScript({ entry, running: 1 }).updated).toBe(false);
+    expect(runScript({ entry, running: 1, status: null }).updated).toBe(false);
+    expect(runScript({ entry, status: { ...ready, idleForMs: 1000 } }).updated).toBe(false);
+    expect(runScript({ entry, status: { ...ready, installing: { id: "codex" } } }).updated).toBe(false);
+    expect(runScript({ entry, status: null }).updated).toBe(true);
+  });
+
+  it("the script gives up on a version that failed on three days", () => {
+    const first = runScript({ entry, updateFails: true });
+    expect(first.exitCode).not.toBe(0);
+    expect(first.failed()).toMatchObject({ version: "commit-0.2.0", days: [expect.any(String)] });
+    const failedDays = ["2020-01-01", "2020-01-02", "2020-01-03"];
+    expect(runScript({ entry, failedDays }).updated).toBe(false);
+    expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.3.0"), failedDays }).updated).toBe(true);
   });
 
   it("the script deletes its automation after an uninstall", () => {
-    expect(runScript({ listed: [] }).calls).toContain("automation delete auto_1 --project proj_personal --yes");
+    expect(runScript({ listed: [{ id: "other" }] }).calls).toContain("automation delete auto_1 --project proj_personal --yes");
+    expect(runScript({ listed: [{ name: "auto-update" }] }).calls).not.toContain("delete");
   });
 });

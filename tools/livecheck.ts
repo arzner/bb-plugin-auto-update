@@ -74,7 +74,9 @@ function writeReport(finished: boolean): void {
   writeFileSync(join(values.out, "report.md"), `${lines.join("\n")}\n`);
 }
 
-/** A bb with its own local plugin repositories and a stand-in `codex` on PATH. */
+const STAND_INS = { codex: "0.170.0", "claude-code": "0.0.1" };
+
+/** A bb with its own local plugin repositories and stand-ins for both CLIs on PATH. */
 class World {
   private constructor(
     readonly dir: string,
@@ -86,13 +88,14 @@ class World {
     const bin = join(dir, "bin");
     const version = join(dir, "codex-version");
     mkdirSync(bin);
-    writeFileSync(version, "0.170.0\n");
+    writeFileSync(version, `${STAND_INS.codex}\n`);
     // Updates to the version bb looks up on npm, as the real CLI does.
     writeFileSync(
       join(bin, "codex"),
       `#!/bin/sh\nif [ "$1" = "update" ]; then npm view @openai/codex version > "${version}"; exit 0; fi\necho "codex-cli $(cat "${version}")"\n`,
     );
-    chmodSync(join(bin, "codex"), 0o755);
+    writeFileSync(join(bin, "claude"), `#!/bin/sh\n[ "$1" = "update" ] && exit 1\necho "${STAND_INS["claude-code"]} (Claude Code)"\n`);
+    for (const name of ["codex", "claude"]) chmodSync(join(bin, name), 0o755);
     // ~/.local/bin holds the real CLIs on a developer's machine.
     const path = (allowListed(process.env).PATH ?? "").split(delimiter).filter((entry) => !entry.endsWith("/.local/bin"));
     const bb = await ThrowawayBb.prepare({
@@ -176,6 +179,18 @@ class World {
     return JSON.parse(await this.cli(...args, "--json")) as T;
   }
 
+  /** Throws unless bb sees the stand-ins: a real CLI of this machine must never be updated. */
+  async requireStandIns(): Promise<void> {
+    const { machines } = await this.json<{ machines: { providerStatus: Record<string, { executablePath: string | null; currentVersion: string | null }> }[] }>("updates", "status");
+    for (const [provider, version] of Object.entries(STAND_INS)) {
+      const cli = machines[0]?.providerStatus[provider];
+      if (machines.length !== 1 || cli?.currentVersion !== version || !cli.executablePath?.startsWith(join(this.dir, "bin"))) {
+        throw new Error(`the throwaway bb does not use the stand-in for ${provider}; no CLI was updated`);
+      }
+    }
+  }
+
+  codexVersion = () => readFileSync(join(this.dir, "codex-version"), "utf8").trim();
   history = () => this.json<HistoryEntry[]>("auto-update", "history");
   status = () => this.json<Status>("auto-update", "status");
 
@@ -212,10 +227,12 @@ async function updates(world: World): Promise<void> {
 
   check("Everything is off after the install", (await world.status()).plugins === "off");
   await world.cli("auto-update", "on", "plugins", "--ids", "notes,kanban");
+  await world.requireStandIns();
+  await world.cli("plugin", "config", "auto-update", "set", "cliProviders", "codex");
   await world.cli("auto-update", "on", "clis");
   await world.cli("auto-update", "run");
   await world.until("A plugin is updated from its git tag", async () => (await world.versionOf("notes")) === "0.1.1");
-  await world.until("Codex is updated by its own command", async () => (await world.history()).some((entry) => entry.kind === "cli" && entry.outcome === "updated"));
+  await world.until("Codex is updated by its own command", async () => world.codexVersion() !== STAND_INS.codex && (await world.history()).some((entry) => entry.name === "Codex" && entry.outcome === "updated"));
   check("A major version is held back", (await world.status()).held.some((held) => held.id === "kanban") && (await world.versionOf("kanban")) === "1.4.0");
 
   await world.release("bb-plugin-notes", "0.1.2", "export default function plugin() { throw new Error('broken release'); }\n");
@@ -235,6 +252,7 @@ async function self(world: World): Promise<void> {
   await world.cli("auto-update", "on", "self");
   await world.until("Turning self-update on creates an automation", async () => (await world.status()).self.automationId !== null);
   const id = (await world.status()).self.automationId!;
+  await world.cli("plugin", "config", "auto-update", "set", "idleMinutes", "0");
   await world.cli("automation", "run", id, ...PERSONAL);
   await world.until("The automation updates Auto Update itself", async () => (await world.versionOf("auto-update")) === next);
   // bb watches a new version for about 30 seconds before the run ends.

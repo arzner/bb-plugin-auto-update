@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
 
+# A new push to a pull request replaces its running checks; main is never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Read-only unless a job asks for more (the comment and release jobs).
 permissions:
   contents: read
@@ -84,6 +89,10 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RESULT: ${{ needs.livecheck.result }}
         run: |
+          if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)" != "$HEAD_SHA" ]; then
+            echo "a newer commit was pushed; leaving the comment to its run"
+            exit 0
+          fi
           {
             echo "<!-- bb-plugin-auto-update:livecheck -->"
             if [ -f livecheck-report/report.md ]; then

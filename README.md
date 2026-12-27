@@ -28,7 +28,7 @@ Then choose what to update in Settings → Auto Update, or with the commands bel
 | Install major plugin versions | Off | 1.x to 2.x waits for you |
 | Update Codex and Claude Code | Off | On every connected machine |
 | CLIs to update | `codex, claude-code` | Provider IDs |
-| Update this plugin | Off | Adds a daily script to Automations |
+| Update this plugin | Off | Adds a nightly script to Automations |
 | Idle minutes before installing | 15 | 0 to 1440 |
 | Notify about results | On | Uses the Push notifications plugin |
 
@@ -53,6 +53,7 @@ bb auto-update history
 ## Limits
 
 - Plugins run with full access to bb. An automatic update installs code nobody reviewed, so list only plugins you trust.
+- Messages sent with **Send now**, edited messages and compaction skip the queue, so they can start a turn during an install.
 - bb rolls back a plugin that fails to start. A failed Codex or Claude Code update is not rolled back.
 - A version that was rolled back, or failed three times, is skipped until a newer one is released.
 - Plugins update within the version range they were installed with. For newer releases outside it, see [Plugin Updates](https://getbb.app/marketplace/plugin-updates).
