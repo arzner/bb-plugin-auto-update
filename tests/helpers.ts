@@ -57,6 +57,37 @@ export async function start(settings: Record<string, string | number | boolean>,
       return { ok: true, channels: ["web"] };
     },
   };
+  /** Runs the fake install at once; the job reports how it ended. */
+  const jobs = new Map<string, object>();
+  const job = (work: Promise<object>, base: object) => {
+    const id = `job_${jobs.size + 1}`;
+    jobs.set(id, { id, ...base, state: "running" });
+    void work.then(
+      (done) => jobs.set(id, { id, ...base, state: "completed", ...done }),
+      (error: Error) => jobs.set(id, { id, ...base, state: "failed", error: error.message, events: [{ type: "error", message: error.message }] }),
+    );
+    return { id, ...base, state: "running" };
+  };
+  const jobArea = {
+    list: async () => [...jobs.values()],
+    get: async ({ jobId }: { jobId: string }) => {
+      const found = jobs.get(jobId);
+      if (found === undefined) throw new Error("unknown job");
+      return found;
+    },
+  };
+  const applyUpdate = async (input: { pluginId: string }) => {
+    const custom = (sdk.plugins as { applyUpdate?: (input: object) => Promise<object> } | undefined)?.applyUpdate;
+    if (custom !== undefined) return custom(input);
+    state.updates = state.updates.filter((entry) => (entry as { id: string }).id !== input.pluginId);
+    return { applied: true, outcome: "updated" };
+  };
+  const installCli = async () => {
+    const custom = (sdk.hosts as { installProviderCli?: () => Promise<object[]> } | undefined)?.installProviderCli;
+    if (custom !== undefined) return custom();
+    state.cli = { codex: codex("0.181.0", "0.181.0") };
+    return [{ type: "completed", provider: "codex", exitCode: 0, signal: null, success: true }];
+  };
   const { bb, harness } = createFakePluginHost({
     pluginId: "auto-update",
     settings,
@@ -65,11 +96,9 @@ export async function start(settings: Record<string, string | number | boolean>,
       plugins: {
         list: async () => ({ plugins: state.plugins }),
         checkUpdates: async () => state.updates,
-        experimental_updateJobs: { list: async () => [] },
-        applyUpdate: async ({ pluginId }: { pluginId: string }) => {
-          state.updates = state.updates.filter((entry) => (entry as { id: string }).id !== pluginId);
-          return { applied: true, outcome: "updated" };
-        },
+        experimental_updateJobs: jobArea,
+        experimental_startUpdate: async (input: { pluginId: string }) =>
+          job(applyUpdate(input).then((result) => ({ result })), { pluginId: input.pluginId }),
         callRpc: async ({ pluginId, method, input, outputSchema }: any) => {
           if (pluginId === "automations" && state.automationsAway) throw new Error("automations is away");
           return outputSchema.parse(await rpc[method]!(input));
@@ -79,11 +108,8 @@ export async function start(settings: Record<string, string | number | boolean>,
       hosts: {
         list: async () => [{ id: "host_1", name: "machine", status: "connected" }],
         providerCliStatus: async () => state.cli,
-        experimental_providerCliInstallJobs: { list: async () => [] },
-        installProviderCli: async () => {
-          state.cli = { codex: codex("0.181.0", "0.181.0") };
-          return [{ type: "completed", provider: "codex", exitCode: 0, signal: null, success: true }];
-        },
+        experimental_providerCliInstallJobs: jobArea,
+        experimental_startProviderCliInstall: async () => job(installCli().then((events) => ({ events })), { provider: "codex" }),
         ...sdk.hosts,
       },
     } as never,

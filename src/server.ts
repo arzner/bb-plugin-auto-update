@@ -72,7 +72,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   bb.background.service("updater", {
     async start(signal) {
       // bb allows a service five seconds to stop, so an abort does not wait for a running call.
-      const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      const orAbort = (work: Promise<void>) =>
+        new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          const done = () => {
+            signal.removeEventListener("abort", done);
+            resolve();
+          };
+          signal.addEventListener("abort", done);
+          void work.then(done);
+        });
       const run = async (work: () => Promise<void>) => {
         try {
           await work();
@@ -90,15 +99,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
         }
         if (!signal.aborted) await engine.tick();
       };
-      await Promise.race([aborted, run(() => engine.recover(signal))]);
+      await orAbort(run(() => engine.recover(signal)));
       while (!signal.aborted) {
         let timer: NodeJS.Timeout | undefined;
         const woken = new Promise<void>((resolve) => {
           wake = resolve;
           timer = setTimeout(resolve, TICK_MS);
         });
-        await Promise.race([aborted, run(step)]);
-        await Promise.race([aborted, woken]);
+        await orAbort(run(step));
+        await orAbort(woken);
         clearTimeout(timer);
       }
     },

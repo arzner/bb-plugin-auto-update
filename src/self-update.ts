@@ -31,12 +31,13 @@ const bb = (...args) =>
 const json = (...args) => JSON.parse(bb(...args, "--json"));
 const removeAutomation = () => bb("automation", "delete", process.env.BB_AUTOMATION_ID, "--project", process.env.BB_PROJECT_ID, "--yes");
 const major = (label) => Number(/^v?(\\d+)\\.\\d+\\.\\d+/.exec(label)?.[1] ?? NaN);
-// Attempts per version, one per day, in this automation's own folder.
-const FILE = "failed-updates.json";
-const failedDays = (version) => {
+// One attempt per version and day. All script automations share the working directory, hence the own folder.
+const DIR = "auto-update-plugin";
+const FILE = DIR + "/attempts.json";
+const attemptDays = (version) => {
   try {
-    const failed = JSON.parse(fs.readFileSync(FILE, "utf8"));
-    return failed.version === version ? failed.days : [];
+    const attempts = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    return attempts.version === version ? attempts.days : [];
   } catch {
     return [];
   }
@@ -53,6 +54,8 @@ function waitFor() {
   } catch {
     return null;
   }
+  if (status.self.on !== true) return "self-update is turned off";
+  if (status.runningThreads > 0) return status.runningThreads + " thread(s) running";
   if (status.installing) return "another update is installing";
   if (status.idleForMs < status.idleMinutes * 60000) return "bb was in use a moment ago";
   return null;
@@ -74,17 +77,15 @@ function main() {
   const next = entry.candidate;
   if (plugin.updateState?.lastFailure?.version === next.version) return;
   if (process.env.AUTO_UPDATE_ALLOW_MAJOR !== "1" && !(major(next.label) <= major(entry.installed.label))) return console.log("Not updating to " + next.label + ": new major version");
-  const days = failedDays(next.version);
+  const days = attemptDays(next.version);
   const today = new Date().toISOString().slice(0, 10);
-  if (days.length >= 3 && !days.includes(today)) return console.log("Not updating to " + next.label + ": it failed on three days");
+  if (days.includes(today)) return console.log("Not updating to " + next.label + ": already tried today");
+  if (days.length >= 3) return console.log("Not updating to " + next.label + ": it failed on three days");
   const reason = waitFor();
   if (reason !== null) return console.log("Not updating now: " + reason);
-  try {
-    console.log(bb("plugin", "update", id, "--yes").trim());
-  } catch (error) {
-    if (!days.includes(today)) fs.writeFileSync(FILE, JSON.stringify({ version: next.version, days: [...days, today] }));
-    throw error;
-  }
+  fs.mkdirSync(DIR, { recursive: true });
+  fs.writeFileSync(FILE, JSON.stringify({ version: next.version, days: [...days, today] }));
+  console.log(bb("plugin", "update", id, "--yes").trim());
 }
 main();
 `;

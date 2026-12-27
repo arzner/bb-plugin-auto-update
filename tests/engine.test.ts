@@ -15,7 +15,7 @@ async function engineFor(settings: Partial<Settings>, world: Parameters<typeof s
   const { bb, state, harness } = await start({}, world, sdk);
   let now = 1_000_000;
   const current = { ...BASE, ...settings };
-  const engine = new Engine({ bb, getSettings: async () => ({ ...current }), onChange: () => {}, now: () => now });
+  const engine = new Engine({ bb, getSettings: async () => ({ ...current }), onChange: () => {}, now: () => now, pollMs: 1 });
   return { bb, harness, state, settings: current, engine, advance: (ms: number) => (now += ms) };
 }
 
@@ -129,7 +129,7 @@ describe("an install never surprises", () => {
     await engine.tick();
     expect(await engine.history()).toEqual([]);
     expect(engine.holding).toBe(false);
-    advance(11_000);
+    advance(61_000);
     await engine.tick();
     expect(await engine.history()).toHaveLength(1);
   });
@@ -146,6 +146,41 @@ describe("an install never surprises", () => {
     engine.settingsChanged();
     await engine.tick();
     expect(await engine.history()).toEqual([]);
+  });
+
+  it("a forced run is one attempt", async () => {
+    const { engine } = await engineFor({ pluginUpdates: "all" }, { updates: [two[0]!], running: [{ id: "t", hostId: null }] }, {
+      plugins: { applyUpdate: async () => { throw new Error("network down"); } },
+    });
+    engine.requestInstall((await engine.check()).pending, true);
+    await engine.tick();
+    await engine.check();
+    await engine.tick();
+    expect(await engine.history()).toHaveLength(1);
+  });
+
+  it("looks at the idle time again after waiting for a check", async () => {
+    let checks = 0;
+    const world = await engineFor({ pluginUpdates: "all" }, {}, {
+      plugins: { checkUpdates: async () => { if (++checks === 2) world.engine.noteActivity(); return [two[0]!]; } },
+    });
+    await world.engine.check();
+    world.advance(15 * MINUTE);
+    await Promise.all([world.engine.tick(), world.engine.check()]);
+    expect(await world.engine.history()).toEqual([]);
+  });
+
+  it("one machine that is gone does not block the other updates", async () => {
+    let gone = false;
+    const { engine } = await engineFor({ cliUpdates: true, pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+      hosts: { providerCliStatus: async () => { if (gone) throw new Error("no such machine"); return { codex: codex("0.180.0", "0.181.0") }; } },
+      plugins: { checkUpdates: async () => [two[0]!] },
+    });
+    await engine.check();
+    gone = true;
+    await engine.tick();
+    expect((await engine.history()).map((entry) => entry.name)).toEqual(["one"]);
+    expect((await engine.snapshot()).held[0]?.reason).toContain("no such machine");
   });
 
   it("applies a setting that changes during a check or between two installs", async () => {
@@ -220,15 +255,26 @@ describe("failures", () => {
     expect((await engine.check()).pending).toEqual([]);
   });
 
-  it("finds out after a restart that the install went through", async () => {
-    let jobs = [{ pluginId: "one", state: "running" }];
-    const { engine, bb } = await engineFor({}, {}, {
-      plugins: { experimental_updateJobs: { list: async () => { const now = jobs; jobs = []; return now; } } },
-    });
-    const inFlight = { key: "plugin:one", kind: "plugin", id: "one", hostId: null, name: "one", from: "0.9.0", to: "1.0.0", version: "c" };
-    await bb.storage.kv.set("state", { inFlight });
-    await engine.recover(new AbortController().signal);
-    expect(await engine.history()).toMatchObject([{ outcome: "updated", to: "1.0.0" }]);
+  it("finds out after a restart how the install ended", async () => {
+    const inFlight = { key: "plugin:one", kind: "plugin", id: "one", hostId: null, name: "one", from: "0.9.0", to: "1.0.0", version: "c", jobId: "j" };
+    const recovered = async (job: object | null, failures = {}) => {
+      const answers = [{ state: "running" }, job];
+      const get = async () => {
+        const next = answers.length > 1 ? answers.shift() : answers[0];
+        if (next === null) throw new Error("unknown job");
+        return next;
+      };
+      const { engine, bb } = await engineFor({}, {}, { plugins: { experimental_updateJobs: { get, list: async () => [] } } });
+      await bb.storage.kv.set("state", { inFlight, failures });
+      await engine.recover(new AbortController().signal);
+      return { entry: (await engine.history())[0], state: await bb.storage.kv.get<{ failures: object; inFlight: unknown }>("state") };
+    };
+    expect((await recovered({ state: "completed", result: { outcome: "updated" } })).entry).toMatchObject({ outcome: "updated" });
+    expect((await recovered(null)).entry).toMatchObject({ outcome: "updated" });
+    const twice = { "plugin:one": { version: "c", attempts: 2, final: false } };
+    const failed = await recovered({ state: "failed", error: "no network" }, twice);
+    expect(failed.entry).toMatchObject({ outcome: "failed" });
+    expect(failed.state).toMatchObject({ inFlight: null, failures: { "plugin:one": { attempts: 3, final: true } } });
   });
 
   it("tries a failing version three times, then waits for a newer one", async () => {

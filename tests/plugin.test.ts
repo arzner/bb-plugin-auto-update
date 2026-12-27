@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -99,7 +99,7 @@ describe("the self-update automation", () => {
     await service.done;
   });
 
-  const ready = { installing: null, idleForMs: 900_000, idleMinutes: 15 };
+  const ready = { self: { on: true }, runningThreads: 0, installing: null, idleForMs: 900_000, idleMinutes: 15 };
   /** Runs the real script against a stand-in `bb` that logs its calls. */
   function runScript(options: { listed?: object[]; entry?: object; allowMajor?: string; running?: number; status?: object | null; updateFails?: boolean; failedDays?: string[] }) {
     const dir = mkdtempSync(join(tmpdir(), "self-update-"));
@@ -115,7 +115,8 @@ describe("the self-update automation", () => {
       "automation delete auto_1 --project proj_personal --yes": "deleted",
     };
     writeFileSync(log, "");
-    if (options.failedDays) writeFileSync(join(dir, "failed-updates.json"), JSON.stringify({ version: "commit-0.2.0", days: options.failedDays }));
+    mkdirSync(join(dir, "auto-update-plugin"));
+    if (options.failedDays) writeFileSync(join(dir, "auto-update-plugin/attempts.json"), JSON.stringify({ version: "commit-0.2.0", days: options.failedDays }));
     writeFileSync(
       bb,
       `#!${process.execPath}\nconst args = process.argv.slice(2).join(" ");\nrequire("fs").appendFileSync(${JSON.stringify(log)}, args + "\\n");\n` +
@@ -128,7 +129,7 @@ describe("the self-update automation", () => {
       env: { BB_CLI: bb, BB_AUTOMATION_ID: "auto_1", BB_PROJECT_ID: "proj_personal", AUTO_UPDATE_PLUGIN_ID: "auto-update", AUTO_UPDATE_ALLOW_MAJOR: options.allowMajor ?? "0" },
     });
     const calls = readFileSync(log, "utf8");
-    return { stdout, exitCode, calls, updated: calls.includes("plugin update"), failed: () => JSON.parse(readFileSync(join(dir, "failed-updates.json"), "utf8")) };
+    return { stdout, exitCode, calls, updated: calls.includes("plugin update"), failed: () => JSON.parse(readFileSync(join(dir, "auto-update-plugin/attempts.json"), "utf8")) };
   }
   const entry = pluginUpdate("auto-update", "0.1.0", "0.2.0");
 
@@ -152,15 +153,18 @@ describe("the self-update automation", () => {
     expect(runScript({ entry, running: 1, status: null }).updated).toBe(false);
     expect(runScript({ entry, status: { ...ready, idleForMs: 1000 } }).updated).toBe(false);
     expect(runScript({ entry, status: { ...ready, installing: { id: "codex" } } }).updated).toBe(false);
+    expect(runScript({ entry, status: { ...ready, idleMinutes: 0, runningThreads: 1 } }).updated).toBe(false);
+    expect(runScript({ entry, status: { ...ready, self: { on: false } } }).updated).toBe(false);
     expect(runScript({ entry, status: null }).updated).toBe(true);
   });
 
-  it("the script gives up on a version that failed on three days", () => {
+  it("the script tries a version once a day, on three days", () => {
     const first = runScript({ entry, updateFails: true });
     expect(first.exitCode).not.toBe(0);
     expect(first.failed()).toMatchObject({ version: "commit-0.2.0", days: [expect.any(String)] });
     const failedDays = ["2020-01-01", "2020-01-02", "2020-01-03"];
     expect(runScript({ entry, failedDays }).updated).toBe(false);
+    expect(runScript({ entry, failedDays: [new Date().toISOString().slice(0, 10)] }).updated).toBe(false);
     expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.3.0"), failedDays }).updated).toBe(true);
   });
 
