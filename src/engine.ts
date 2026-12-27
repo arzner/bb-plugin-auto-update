@@ -14,7 +14,7 @@ const MAX_HOLD_MS = 20 * 60_000;
  * it, up to ten seconds each, before its thread counts as running.
  */
 const DISPATCH_SETTLE_MS = 60_000;
-/** How long the self-update script may hold messages; a reload of this plugin ends the hold earlier. */
+/** How long the self-update script may hold messages. The hold ends earlier when bb has finished the update. */
 const SELF_UPDATE_HOLD_MS = 3 * 60_000;
 const DETAIL_LIMIT = 500;
 const HISTORY_LIMIT = 100;
@@ -63,6 +63,8 @@ interface State {
   failures: Record<string, Failure>;
   inFlight: (Update & { jobId?: string }) | null;
   ownVersion: string | null;
+  /** Set by the self-update script's request, so the reloaded plugin keeps holding messages. */
+  selfUpdateUntil: number;
 }
 
 const EMPTY: State = {
@@ -73,6 +75,7 @@ const EMPTY: State = {
   failures: {},
   inFlight: null,
   ownVersion: null,
+  selfUpdateUntil: 0,
 };
 
 export interface Snapshot {
@@ -187,6 +190,8 @@ export class Engine {
       if (reason !== null) {
         this.selfUpdateUntil = 0;
         await this.release();
+      } else {
+        await this.write({ ...(await this.read()), selfUpdateUntil: this.selfUpdateUntil });
       }
       return reason;
     });
@@ -251,6 +256,7 @@ export class Engine {
   recover(signal: AbortSignal): Promise<void> {
     this.signal = signal;
     return this.serialize(async () => {
+      await this.finishSelfUpdate();
       const update = (await this.read()).inFlight;
       if (update === null) return;
       let result: HistoryEntry | null = null;
@@ -264,6 +270,21 @@ export class Engine {
       }
       if (result !== null) await this.notify([result]);
     });
+  }
+
+  /** bb watches a new version for about 30 seconds and may still roll it back. */
+  private async finishSelfUpdate(): Promise<void> {
+    this.selfUpdateUntil = (await this.read()).selfUpdateUntil;
+    if (this.now() >= this.selfUpdateUntil) return;
+    const active = async () => {
+      const jobs = await this.bb.sdk.plugins.experimental_updateJobs.list().catch(() => null);
+      return jobs === null || jobs.some((job) => job.pluginId === this.bb.pluginId && (job.state === "queued" || job.state === "running"));
+    };
+    while (!this.stopped && this.now() < this.selfUpdateUntil && (await active())) await this.pause();
+    if (this.stopped) return;
+    this.selfUpdateUntil = 0;
+    await this.write({ ...(await this.read()), selfUpdateUntil: 0 });
+    await this.release();
   }
 
   /** Null only when bb answered that no such install runs. */

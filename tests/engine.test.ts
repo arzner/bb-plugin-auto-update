@@ -240,6 +240,28 @@ describe("an install never surprises", () => {
     expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("off");
   });
 
+  it("keeps holding messages after its own update until bb has finished it", async () => {
+    const holding: boolean[] = [];
+    let looks = 0;
+    const { bb, engine, advance } = await engineFor({ selfUpdate: true }, {}, {
+      plugins: {
+        experimental_updateJobs: {
+          list: async () => {
+            holding.push(reloaded.holding);
+            return ++looks < 3 ? [{ id: "j", pluginId: "auto-update", state: "running" }] : [];
+          },
+        },
+      },
+    });
+    const now = 1_000_000 + 15 * MINUTE;
+    const reloaded = new Engine({ bb, getSettings: async () => BASE, onChange: () => {}, now: () => now, pollMs: 1 });
+    advance(15 * MINUTE);
+    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toBeNull();
+    await reloaded.recover(new AbortController().signal);
+    expect(holding).toEqual([true, true, true]);
+    expect(reloaded.holding).toBe(false);
+  });
+
   it("applies a setting that changes during a check or between two installs", async () => {
     const world = await engineFor({ pluginUpdates: "all", allowMajor: true, idleMinutes: 0 }, { updates: two }, {
       plugins: { applyUpdate: async () => { world.settings.allowMajor = false; world.engine.settingsChanged(); return { applied: true, outcome: "updated" }; } },
