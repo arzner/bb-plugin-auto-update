@@ -49,10 +49,10 @@ function Updates() {
   useEffect(() => void load(), [load]);
   useRealtime("changed", () => void load());
 
-  async function act(method: "check" | "install") {
+  async function act(work: () => Promise<unknown>) {
     setChecking(true);
     try {
-      await rpc.call(method);
+      await work();
       await load();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -69,10 +69,10 @@ function Updates() {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={BUTTON} disabled={checking} onClick={() => void act("check")}>
+        <button type="button" className={BUTTON} disabled={checking} onClick={() => void act(() => rpc.call("check"))}>
           {checking ? "Checking…" : "Check now"}
         </button>
-        <button type="button" className={BUTTON} disabled={checking || status.pending.length === 0} onClick={() => void act("install")}>
+        <button type="button" className={BUTTON} disabled={checking || status.pending.length === 0} onClick={() => void act(() => rpc.call("install", { versions: status.pending.map((update) => `${update.key}@${update.version}`) }))}>
           Install when threads finish
         </button>
         <span className="text-xs text-muted-foreground">

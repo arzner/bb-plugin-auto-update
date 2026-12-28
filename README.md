@@ -54,6 +54,9 @@ bb auto-update history
 
 - Plugins run with full access to bb. An automatic update installs code nobody reviewed, so list only plugins you trust.
 - Messages sent with **Send now**, edited messages and compaction skip the queue, so they can start a turn during an install. So can a message that other plugins delay for more than a minute, if you set the idle time to 0.
+- Messages wait for at most 20 minutes per install, even if it takes longer.
+- While bb swaps this plugin for its own new version, nothing holds messages for a moment.
+- If the connection to a machine drops during a Codex or Claude Code update, this plugin waits two minutes for it, then counts the update as failed.
 - bb rolls back a plugin that fails to start. A failed Codex or Claude Code update is not rolled back.
 - A version that was rolled back, or failed three times, is skipped until a newer one is released.
 - Plugins update within the version range they were installed with. For newer releases outside it, see [Plugin Updates](https://getbb.app/marketplace/plugin-updates).

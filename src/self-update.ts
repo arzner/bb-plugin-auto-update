@@ -18,44 +18,39 @@ const ID_KEY = "self-update-automation";
 
 /**
  * Runs with node as a module or a script, so it uses neither import nor
- * require. When it cannot tell, it does nothing and says why. `bb plugin
- * update` takes no expected version, so a release that appears between the
- * check and the update is installed instead.
+ * require. While the plugin runs, the plugin itself decides and installs the
+ * version it checked. Only when bb could not start the plugin does the script
+ * use `bb plugin update`, which takes no expected version.
  */
 export const SELF_UPDATE_SCRIPT = `// Created by the Auto Update plugin. Turn off "Update this plugin" in its settings to remove it.
 const { execFileSync } = process.getBuiltinModule("node:child_process");
-const fs = process.getBuiltinModule("node:fs");
 const id = process.env.AUTO_UPDATE_PLUGIN_ID;
 const bb = (...args) =>
   execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 const json = (...args) => JSON.parse(bb(...args, "--json"));
 const removeAutomation = () => bb("automation", "delete", process.env.BB_AUTOMATION_ID, "--project", process.env.BB_PROJECT_ID, "--yes");
 const major = (label) => Number(/^v?(\\d+)\\.\\d+\\.\\d+/.exec(label)?.[1] ?? NaN);
-// One attempt per version and day. All script automations share the working directory, hence the own folder.
-const DIR = "auto-update-plugin";
-const FILE = DIR + "/attempts.json";
-const readAttempts = (version) => {
-  try {
-    const attempts = JSON.parse(fs.readFileSync(FILE, "utf8"));
-    if (attempts.version === version) return attempts;
-  } catch {}
-  return { version, days: [], error: null };
-};
-const writeAttempts = (attempts) => {
-  fs.mkdirSync(DIR, { recursive: true });
-  fs.writeFileSync(FILE, JSON.stringify(attempts));
-};
 
-/** Why the update has to wait, or null. The plugin decides and holds new messages, unless it does not run at all. */
-function waitFor(plugin, from, to) {
-  if (plugin.status === "running") {
-    const answer = json("auto-update", "prepare-self-update", "--from", from, "--to", to);
-    if (answer.ready === true) return null;
-    return typeof answer.reason === "string" ? answer.reason : "unexpected answer from the plugin";
-  }
+function askPlugin() {
+  const { update, reason } = json("auto-update", "self-update");
+  if (update === undefined || reason === undefined) throw new Error("unexpected answer from the plugin");
+  if (update === null) return reason === null ? undefined : console.log("Not updating: " + reason);
+  console.log(reason === null ? "Updating to " + update.to + "; see bb auto-update history" : "Not updating to " + update.to + ": " + reason);
+}
+
+/** bb could not start the plugin, so a newer version is the way out. */
+function rescue(plugin) {
+  const checked = json("plugin", "outdated");
+  const entry = (Array.isArray(checked) ? checked : checked.results).find((result) => result.id === id);
+  if (entry?.outcome === "unavailable") throw new Error(entry.detail ?? "could not check for updates");
+  if (entry?.outcome !== "update-available") return;
+  const next = entry.candidate;
+  if (plugin.updateState?.lastFailure?.version === next.version) return;
+  if (process.env.AUTO_UPDATE_ALLOW_MAJOR !== "1" && !(major(next.label) <= major(entry.installed.label))) return console.log("Not updating to " + next.label + ": new major version");
   const running = json("updates", "status").appUpdate?.runningThreadCount;
-  if (typeof running !== "number") return "bb did not say how many threads run";
-  return running > 0 ? running + " thread(s) running" : null;
+  if (typeof running !== "number") throw new Error("bb did not say how many threads run");
+  if (running > 0) return console.log("Not updating now: " + running + " thread(s) running");
+  console.log(bb("plugin", "update", id, "--yes").trim());
 }
 
 function main() {
@@ -67,31 +62,9 @@ function main() {
     return removeAutomation();
   }
   if (!plugin.enabled) return;
-  const checked = json("plugin", "outdated");
-  const entry = (Array.isArray(checked) ? checked : checked.results).find((result) => result.id === id);
-  if (entry?.outcome === "unavailable") throw new Error(entry.detail ?? "could not check for updates");
-  if (entry?.outcome !== "update-available") return;
-  const next = entry.candidate;
-  if (plugin.updateState?.lastFailure?.version === next.version) return;
-  if (process.env.AUTO_UPDATE_ALLOW_MAJOR !== "1" && !(major(next.label) <= major(entry.installed.label))) return console.log("Not updating to " + next.label + ": new major version");
-  const attempts = readAttempts(next.version);
-  const today = new Date().toISOString().slice(0, 10);
-  if (attempts.days.includes(today) || attempts.days.length >= 3) {
-    // Failing again keeps the reason visible in Automations and in the plugin's status.
-    if (attempts.error) throw new Error("Update to " + next.label + " failed: " + attempts.error);
-    return console.log("Not updating to " + next.label + ": already tried");
-  }
-  const reason = waitFor(plugin, entry.installed.label, next.label);
-  if (reason !== null) return console.log("Not updating now: " + reason);
-  attempts.days.push(today);
-  writeAttempts(attempts);
-  try {
-    console.log(bb("plugin", "update", id, "--yes").trim());
-  } catch (error) {
-    attempts.error = String(error.stderr || error.message).trim().slice(-500);
-    writeAttempts(attempts);
-    throw error;
-  }
+  if (plugin.status === "running") return askPlugin();
+  if (plugin.status === "error" || plugin.status === "incompatible") return rescue(plugin);
+  console.log("Not updating: the plugin's status is " + plugin.status);
 }
 main();
 `;
@@ -102,7 +75,7 @@ const automationSchema = z.looseObject({
   enabled: z.boolean().optional(),
   lastRunStatus: z.string().nullable().optional(),
   lastError: z.string().nullable().optional(),
-  execution: z.looseObject({ env: z.record(z.string(), z.string()).optional() }).optional(),
+  execution: z.looseObject({ mode: z.string().optional(), env: z.record(z.string(), z.string()).optional() }).optional(),
 });
 type Automation = z.infer<typeof automationSchema>;
 
@@ -200,15 +173,17 @@ export class SelfUpdate {
     );
     const automations = Array.isArray(listed) ? listed : listed.automations;
     const known = await this.bb.storage.kv.get<string>(ID_KEY);
-    const named = automations.filter((automation) => automation.id !== known && automation.name === AUTOMATION_NAME);
+    // An automation that the user turned into an agent task or stripped of our marker is theirs now.
+    const named = automations.filter(
+      (automation) => (automation.id === known || automation.name === AUTOMATION_NAME) && automation.execution?.mode !== "agent",
+    );
     // Without the marker it is unclear whose script this is: neither delete it nor add another.
     if (named.some((automation) => automation.execution?.env === undefined)) {
       throw new Error(`Automations did not say who created "${AUTOMATION_NAME}"; check it on the Automations page`);
     }
-    return [
-      ...automations.filter((automation) => automation.id === known),
-      ...named.filter((automation) => automation.execution?.env?.AUTO_UPDATE_PLUGIN_ID === this.bb.pluginId),
-    ];
+    return named
+      .filter((automation) => automation.execution?.env?.AUTO_UPDATE_PLUGIN_ID === this.bb.pluginId)
+      .sort((a, b) => Number(b.id === known) - Number(a.id === known));
   }
 
   private call<T>(method: string, input: Parameters<BbPluginApi["sdk"]["plugins"]["callRpc"]>[0]["input"], outputSchema: z.ZodType<T>): Promise<T> {

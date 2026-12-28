@@ -96,6 +96,11 @@ class World {
     );
     writeFileSync(join(bin, "claude"), `#!/bin/sh\n[ "$1" = "update" ] && exit 1\necho "${STAND_INS["claude-code"]} (Claude Code)"\n`);
     for (const name of ["codex", "claude"]) chmodSync(join(bin, name), 0o755);
+    // bb asks the login shell for PATH, and a system profile could put real CLIs first: this one reads no profile.
+    const shell = join(dir, "shell");
+    mkdirSync(shell);
+    writeFileSync(join(shell, "sh"), '#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c "$last"\n');
+    chmodSync(join(shell, "sh"), 0o755);
     // ~/.local/bin holds the real CLIs on a developer's machine.
     const path = (allowListed(process.env).PATH ?? "").split(delimiter).filter((entry) => !entry.endsWith("/.local/bin"));
     const bb = await ThrowawayBb.prepare({
@@ -104,6 +109,7 @@ class World {
       log,
       serverEnv: {
         PATH: [bin, ...path].join(delimiter),
+        SHELL: join(shell, "sh"),
         BB_SKIP_ONBOARDING: "1",
         BB_TELEMETRY: "0",
         GIT_CONFIG_COUNT: "1",
@@ -219,6 +225,7 @@ class World {
 
 async function updates(world: World): Promise<void> {
   await world.bb.launch();
+  await world.requireStandIns();
   await world.installAutoUpdate();
   await world.demoPlugin("notes", "Notes", "0.1.0");
   await world.demoPlugin("kanban", "Kanban", "1.4.0");
@@ -245,6 +252,7 @@ async function updates(world: World): Promise<void> {
 
 async function self(world: World): Promise<void> {
   await world.bb.launch();
+  await world.requireStandIns();
   await world.installAutoUpdate();
   const [major, minor, patch] = manifest.version.split(".").map(Number);
   const next = `${major}.${minor}.${patch! + 1}`;
@@ -255,7 +263,7 @@ async function self(world: World): Promise<void> {
   await world.cli("plugin", "config", "auto-update", "set", "idleMinutes", "0");
   await world.cli("automation", "run", id, ...PERSONAL);
   await world.until("The automation updates Auto Update itself", async () => (await world.versionOf("auto-update")) === next);
-  // bb watches a new version for about 30 seconds before the run ends.
+  await world.until("The self-update is in the history", async () => (await world.history()).some((entry) => entry.kind === "self" && entry.outcome === "updated" && entry.to === next));
   await world.until("Its run succeeds", async () => (await world.json<{ runs: { status: string }[] }>("automation", "runs", id, ...PERSONAL)).runs[0]?.status === "succeeded");
   if (values.images) return;
   await world.cli("auto-update", "off", "self");

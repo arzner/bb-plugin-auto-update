@@ -29,5 +29,6 @@ export const rpcContract = defineRpcContract({
     output: z.object({ status: statusSchema, history: z.array(historySchema) }),
   },
   check: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
-  install: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
+  /** `releaseKey` of every update the user saw. */
+  install: { input: z.object({ versions: z.array(z.string()) }), output: z.object({ ok: z.literal(true) }) },
 });

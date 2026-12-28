@@ -14,8 +14,8 @@ const MAX_HOLD_MS = 20 * 60_000;
  * it, up to ten seconds each, before its thread counts as running.
  */
 const DISPATCH_SETTLE_MS = 60_000;
-/** How long the self-update script may hold messages. The hold ends earlier when bb has finished the update. */
-const SELF_UPDATE_HOLD_MS = 3 * 60_000;
+/** How long to wait for a machine whose connection was lost during an install. */
+const MACHINE_WAIT_MS = 2 * 60_000;
 const DETAIL_LIMIT = 500;
 const HISTORY_LIMIT = 100;
 const STATE_KEY = "state";
@@ -63,8 +63,6 @@ interface State {
   failures: Record<string, Failure>;
   inFlight: (Update & { jobId?: string }) | null;
   ownVersion: string | null;
-  /** Set by the self-update script's request, so the reloaded plugin keeps holding messages. */
-  selfUpdateUntil: number;
 }
 
 const EMPTY: State = {
@@ -75,7 +73,6 @@ const EMPTY: State = {
   failures: {},
   inFlight: null,
   ownVersion: null,
-  selfUpdateUntil: 0,
 };
 
 export interface Snapshot {
@@ -140,7 +137,8 @@ function failureBlock(failure: Failure | undefined, update: Update, retry: boole
 type PluginJob = Awaited<ReturnType<BbPluginApi["sdk"]["plugins"]["experimental_updateJobs"]["get"]>>;
 type CliJob = Awaited<ReturnType<BbPluginApi["sdk"]["hosts"]["experimental_providerCliInstallJobs"]["get"]>>;
 
-const releaseKey = (update: Update): string => `${update.key}@${update.version}`;
+/** app.tsx builds the same key; it cannot import this module at runtime. */
+export const releaseKey = (update: Update): string => `${update.key}@${update.version}`;
 
 export class Engine {
   private readonly bb: BbPluginApi;
@@ -149,7 +147,6 @@ export class Engine {
   private lastBusyAt: number;
   private nextCheckAt: number;
   private holdUntil = 0;
-  private selfUpdateUntil = 0;
   private heldMessages = false;
   private lastDispatchAt = -Infinity;
   private request: Request | null = null;
@@ -172,7 +169,7 @@ export class Engine {
 
   /** True while an update installs; new turns wait so they never start on a half-replaced CLI. */
   get holding(): boolean {
-    return this.now() < Math.max(this.holdUntil, this.selfUpdateUntil);
+    return this.now() < this.holdUntil;
   }
 
   noteHeld(): void {
@@ -180,31 +177,69 @@ export class Engine {
   }
 
   /**
-   * The self-update script asks right before it installs. Null: go ahead,
-   * messages are held; otherwise the reason to wait.
+   * The self-update script asks for this. bb gets the exact version that was
+   * checked. The answer comes as soon as the install has started, because it
+   * reloads this plugin; `recover` in the new instance records the result.
    */
-  prepareSelfUpdate(from: string, to: string): Promise<string | null> {
-    return this.serialize(async () => {
-      this.selfUpdateUntil = this.now() + SELF_UPDATE_HOLD_MS;
-      const reason = await this.selfUpdateBlock(from, to);
-      if (reason !== null) {
-        this.selfUpdateUntil = 0;
-        await this.release();
-      } else {
-        await this.write({ ...(await this.read()), selfUpdateUntil: this.selfUpdateUntil });
-      }
-      return reason;
+  startSelfUpdate(): Promise<{ update: Update | null; reason: string | null }> {
+    return new Promise((resolve, reject) => {
+      this.serialize(async () => {
+        let result: HistoryEntry | null = null;
+        try {
+          const settingsVersion = this.settingsVersion;
+          const settings = await this.options.getSettings();
+          if (!settings.selfUpdate) return resolve({ update: null, reason: "self-update is turned off" });
+          const entry = (await this.bb.sdk.plugins.checkUpdates({ pluginId: this.bb.pluginId })).find(({ id }) => id === this.bb.pluginId);
+          if (entry?.outcome === "unavailable") throw new Error(entry.detail ?? "could not check for updates");
+          if (entry?.outcome !== "update-available" || entry.candidate === undefined) return resolve({ update: null, reason: null });
+          const own = (await this.bb.sdk.plugins.list()).plugins.find((plugin) => plugin.id === this.bb.pluginId);
+          const update: Update = {
+            key: `plugin:${this.bb.pluginId}`,
+            kind: "plugin",
+            id: this.bb.pluginId,
+            hostId: null,
+            name: own?.name ?? this.bb.pluginId,
+            from: entry.installed.label,
+            to: entry.candidate.label,
+            version: entry.candidate.version,
+          };
+          const wait = (reason: string) => resolve({ update, reason });
+          const unreadable = majorOf(update.from) === null || majorOf(update.to) === null;
+          if (!settings.allowMajor && unreadable) return wait("it may be a new major version; install it yourself");
+          const blocked = pluginBlock(settings, own, update, false) || failureBlock((await this.read()).failures[update.key], update, false);
+          if (blocked !== "") return wait(blocked);
+
+          if (!(await this.isIdle())) return wait("bb is in use");
+          this.hold();
+          await this.write({ ...(await this.read()), inFlight: update });
+          if (this.isSettling || !(await this.isIdle()) || settingsVersion !== this.settingsVersion || this.stopped) {
+            await this.write({ ...(await this.read()), inFlight: null });
+            return wait("bb is in use or the settings changed");
+          }
+          result = await this.attempt(update, async () => {
+            const jobId = await this.startJob(update);
+            resolve({ update, reason: null });
+            if (!this.stopped) await this.write({ ...(await this.read()), inFlight: { ...update, jobId } });
+            return jobId;
+          });
+          if (this.stopped) return;
+          await this.finish(update, result);
+          if (result?.outcome === "failed") reject(new Error(result.detail ?? "the update failed"));
+        } finally {
+          await this.release();
+        }
+        if (result !== null) await this.notify([result]);
+      }).catch(reject);
     });
   }
 
-  private async selfUpdateBlock(from: string, to: string): Promise<string | null> {
-    const settings = await this.options.getSettings();
-    if (!settings.selfUpdate) return "self-update is turned off";
-    const [before, after] = [majorOf(from), majorOf(to)];
-    if (!settings.allowMajor && (before === null || after === null || after > before)) return `${to} is a new major version`;
-    if ((await this.read()).inFlight !== null) return "another update is installing";
-    if (this.now() - this.lastDispatchAt < DISPATCH_SETTLE_MS || !(await this.isIdle())) return "bb is in use";
-    return null;
+  private hold(): void {
+    this.holdUntil = this.now() + MAX_HOLD_MS;
+  }
+
+  /** A message that just passed the hook may still start a turn. */
+  private get isSettling(): boolean {
+    return this.now() - this.lastDispatchAt < DISPATCH_SETTLE_MS;
   }
 
   /** A message passed the hook, so a turn is about to start. */
@@ -256,12 +291,11 @@ export class Engine {
   recover(signal: AbortSignal): Promise<void> {
     this.signal = signal;
     return this.serialize(async () => {
-      await this.finishSelfUpdate();
       const update = (await this.read()).inFlight;
       if (update === null) return;
       let result: HistoryEntry | null = null;
       try {
-        this.holdUntil = this.now() + MAX_HOLD_MS;
+        this.hold();
         result = await this.attempt(update, async () => update.jobId ?? (await this.findJob(update)));
         if (this.stopped) return;
         await this.finish(update, result);
@@ -270,21 +304,6 @@ export class Engine {
       }
       if (result !== null) await this.notify([result]);
     });
-  }
-
-  /** bb watches a new version for about 30 seconds and may still roll it back. */
-  private async finishSelfUpdate(): Promise<void> {
-    this.selfUpdateUntil = (await this.read()).selfUpdateUntil;
-    if (this.now() >= this.selfUpdateUntil) return;
-    const active = async () => {
-      const jobs = await this.bb.sdk.plugins.experimental_updateJobs.list().catch(() => null);
-      return jobs === null || jobs.some((job) => job.pluginId === this.bb.pluginId && (job.state === "queued" || job.state === "running"));
-    };
-    while (!this.stopped && this.now() < this.selfUpdateUntil && (await active())) await this.pause();
-    if (this.stopped) return;
-    this.selfUpdateUntil = 0;
-    await this.write({ ...(await this.read()), selfUpdateUntil: 0 });
-    await this.release();
   }
 
   /** Null only when bb answered that no such install runs. */
@@ -298,8 +317,8 @@ export class Engine {
   }
 
   /** Repeats a request while the connection or the server fails: an install may still be running. */
-  private async untilAnswered<T>(ask: () => Promise<T>): Promise<T> {
-    const deadline = this.now() + MAX_HOLD_MS;
+  private async untilAnswered<T>(ask: () => Promise<T>, waitMs = MAX_HOLD_MS): Promise<T> {
+    const deadline = this.now() + waitMs;
     for (;;) {
       try {
         return await ask();
@@ -450,12 +469,11 @@ export class Engine {
         for (const update of (await this.read()).pending) {
           const requested = this.request?.updates.has(releaseKey(update)) === true;
           const force = requested && this.request!.force;
-          if (this.now() < this.selfUpdateUntil) break;
           if (!requested && !(await this.isIdle())) continue;
-          // Hold new messages first, then look again. A message that passed the
-          // hook just before may still start a turn, so that defers the install.
-          this.holdUntil = this.now() + MAX_HOLD_MS;
-          if (!force && (this.now() - this.lastDispatchAt < DISPATCH_SETTLE_MS || (await this.countRunning()) > 0)) break;
+          // Hold new messages first, then look again.
+          this.hold();
+          const busy = async () => !force && (this.isSettling || (requested ? (await this.countRunning()) > 0 : !(await this.isIdle())));
+          if (await busy()) break;
           const blocked = await this.recheck(update, force).catch((error: unknown) => `could not check it again: ${message(error)}`);
           if (!this.listIsCurrent || this.stopped) break;
           const state = await this.read();
@@ -465,7 +483,11 @@ export class Engine {
             continue;
           }
           await this.write({ ...state, pending, inFlight: update });
-          if (this.stopped) break;
+          // The recheck can take a while, and "Send now" skips the hold: look once more, right before the start.
+          if ((await busy()) || !this.listIsCurrent || this.stopped) {
+            if (!this.stopped) await this.write(state);
+            break;
+          }
           // One request, one attempt.
           this.request?.updates.delete(releaseKey(update));
           this.bb.log.info(`Updating ${update.name} ${update.from} -> ${update.to}`);
@@ -508,15 +530,18 @@ export class Engine {
     const state = await this.read();
     const { [update.key]: previous, ...failures } = state.failures;
     let held = state.held;
-    if (result?.outcome === "interrupted") {
+    // Without a result for this version, what is known about it stays.
+    if (result === null || result.outcome === "interrupted") {
       if (previous !== undefined) failures[update.key] = previous;
-    } else if (result !== null && result.outcome !== "updated") {
+    } else if (result.outcome !== "updated") {
       const attempts = (previous?.version === update.version ? previous.attempts : 0) + 1;
       const failure = { version: update.version, attempts, final: result.outcome === "rolled-back" || attempts >= MAX_ATTEMPTS };
       failures[update.key] = failure;
       if (failure.final) held = [...held, { ...update, reason: failureBlock(failure, update, false) }];
     }
-    await this.write({ ...state, held, failures, inFlight: null });
+    // A self-update is recorded here; the next check must not record it again.
+    const ownVersion = update.id === this.bb.pluginId && result?.outcome === "updated" ? null : state.ownVersion;
+    await this.write({ ...state, held, failures, ownVersion, inFlight: null });
     if (result !== null) await this.record(result);
   }
 
@@ -596,7 +621,13 @@ export class Engine {
   }
 
   private async cliResult(update: Update, job: CliJob): Promise<HistoryEntry> {
-    if (job.state === "failed") throw new Error(job.error);
+    if (job.state === "failed") {
+      // bb lost the machine, so its update command may have finished or still
+      // run. Wait for the machine before anything else installs.
+      const version = await this.untilAnswered(() => this.cliVersion(update), MACHINE_WAIT_MS).catch(() => null);
+      if (version === update.version) return this.entry(update, "updated", null);
+      throw new Error(job.error);
+    }
     const events = job.state === "completed" ? job.events : [];
     const last = events.at(-1);
     if (last?.type === "error") throw new Error(last.message);
@@ -638,7 +669,7 @@ export class Engine {
   }
 
   private entry(update: Update, outcome: HistoryEntry["outcome"], detail: string | null): HistoryEntry {
-    return { at: this.now(), kind: update.kind, name: update.name, from: update.from, to: update.to, outcome, detail: detail?.slice(0, DETAIL_LIMIT) ?? null };
+    return { at: this.now(), kind: update.id === this.bb.pluginId ? "self" : update.kind, name: update.name, from: update.from, to: update.to, outcome, detail: detail?.slice(0, DETAIL_LIMIT) ?? null };
   }
 
   private async record(entry: HistoryEntry): Promise<void> {

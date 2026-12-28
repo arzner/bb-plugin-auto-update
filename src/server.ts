@@ -1,7 +1,7 @@
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { rpcContract, type Status } from "./contract.js";
-import { Engine, type HistoryEntry } from "./engine.js";
+import { Engine, releaseKey, type HistoryEntry } from "./engine.js";
 import { SelfUpdate } from "./self-update.js";
 import { parseIds, SETTINGS, type Settings } from "./settings.js";
 
@@ -124,8 +124,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       await engine.check();
       return { ok: true as const };
     },
-    async install() {
-      engine.requestInstall((await engine.snapshot()).pending, false);
+    async install({ versions }) {
+      // Only what the user saw; a version found since then waits for the idle time.
+      const seen = new Set(versions);
+      engine.requestInstall((await engine.snapshot()).pending.filter((update) => seen.has(releaseKey(update))), false);
       wake();
       return { ok: true as const };
     },
@@ -164,16 +166,13 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             return { exitCode: 0, stdout: options.json ? JSON.stringify(current2, null, 2) : `${text}\n${statusText(current2)}` };
           },
         }),
-        "prepare-self-update": cliCommand({
-          summary: "Used by the self-update script: hold messages for the update, or say why it has to wait",
-          options: {
-            from: { type: "string", description: "Installed version", required: true },
-            to: { type: "string", description: "New version", required: true },
-            json: JSON_OPTION,
-          },
+        "self-update": cliCommand({
+          summary: "Used by the self-update script: update this plugin if it is on and bb is idle, or say why not",
+          options: { json: JSON_OPTION },
           async run({ options }) {
-            const reason = await engine.prepareSelfUpdate(options.from, options.to);
-            return { exitCode: 0, stdout: options.json ? JSON.stringify({ ready: reason === null, reason }) : (reason ?? "Ready; messages are held for three minutes.") };
+            const { update, reason } = await engine.startSelfUpdate();
+            const text = update === null ? (reason ?? "Up to date.") : reason === null ? `Updating to ${update.to}.` : `Not updating to ${update.to}: ${reason}`;
+            return { exitCode: 0, stdout: options.json ? JSON.stringify({ update, reason }) : text };
           },
         }),
         history: cliCommand({

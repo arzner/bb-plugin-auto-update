@@ -204,13 +204,16 @@ describe("an install never surprises", () => {
     expect(await world.engine.history()).toMatchObject([{ outcome: "updated" }]);
   });
 
-  it("does not blame its version for an update to another one", async () => {
-    const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+  it("does not blame its version for an update to another one, nor forget its failures", async () => {
+    const { engine, bb } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
       plugins: { applyUpdate: async () => ({ outcome: "rolled-back", to: { version: "commit-2.0.0", label: "2.0.0" } }) },
     });
+    const failures = { "plugin:one": { version: "commit-1.1.0", attempts: 2, final: false } };
+    await bb.storage.kv.set("state", { failures });
     await engine.check();
     await engine.tick();
     expect(await engine.history()).toEqual([]);
+    expect(await bb.storage.kv.get("state")).toMatchObject({ failures });
     expect((await engine.check()).pending).toHaveLength(1);
   });
 
@@ -223,43 +226,108 @@ describe("an install never surprises", () => {
     expect(recheck).not.toHaveBeenCalled();
   });
 
-  it("holds messages for the self-update script only when it may install", async () => {
-    const { engine, settings, state, advance } = await engineFor({ selfUpdate: true }, {});
-    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("in use");
+  const own = pluginUpdate("auto-update", "0.1.0", "0.2.0");
+
+  it("updates itself only when allowed and idle, to the version it checked", async () => {
+    const started = vi.fn(async (_input: object) => ({ applied: true, outcome: "updated" }));
+    const { engine, settings, state, advance } = await engineFor({ selfUpdate: true }, { updates: [own] }, { plugins: { applyUpdate: started } });
+    const reason = async () => (await engine.startSelfUpdate()).reason;
+    expect(await reason()).toContain("in use");
     advance(15 * MINUTE);
-    expect(await engine.prepareSelfUpdate("0.1.0", "1.0.0")).toContain("major");
-    expect(await engine.prepareSelfUpdate("0.1.0", "next")).toContain("major");
-    expect(engine.holding).toBe(false);
-    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toBeNull();
-    expect(engine.holding).toBe(true);
-    advance(3 * MINUTE);
-    expect(engine.holding).toBe(false);
+    for (const to of ["1.0.0", "next"]) {
+      state.updates = [pluginUpdate("auto-update", "0.1.0", to)];
+      expect(await reason()).toContain("major");
+    }
+    state.updates = [own];
     state.running = [{ id: "t", hostId: null }];
-    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("in use");
+    expect(await reason()).toContain("in use");
+    state.running = [];
     settings.selfUpdate = false;
-    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toContain("off");
+    advance(15 * MINUTE);
+    expect(await reason()).toContain("off");
+    settings.selfUpdate = true;
+    expect(engine.holding).toBe(false);
+    expect(started).not.toHaveBeenCalled();
+    expect(await engine.startSelfUpdate()).toMatchObject({ reason: null, update: { to: "0.2.0" } });
+    expect(started).toHaveBeenCalledWith({ pluginId: "auto-update", expectedVersion: "commit-0.2.0" });
+    await vi.waitFor(async () => expect(await engine.history()).toMatchObject([{ kind: "self", outcome: "updated" }]));
+    expect(state.notifications).toHaveLength(1);
+    state.updates = [];
+    expect(await engine.startSelfUpdate()).toEqual({ update: null, reason: null });
   });
 
-  it("keeps holding messages after its own update until bb has finished it", async () => {
+  it("does not update itself when the setting is turned off meanwhile, nor hold messages after an error", async () => {
+    let onList = () => {};
+    const world = await engineFor({ selfUpdate: true, idleMinutes: 0 }, { updates: [own] }, { threads: { listRunning: async () => { onList(); return []; } } });
+    onList = () => { if (world.engine.holding) { world.settings.selfUpdate = false; world.engine.settingsChanged(); } };
+    expect((await world.engine.startSelfUpdate()).reason).toContain("settings changed");
+    world.settings.selfUpdate = true;
+    onList = () => { if (world.engine.holding) throw new Error("bb is gone"); };
+    await expect(world.engine.startSelfUpdate()).rejects.toThrow("bb is gone");
+    await vi.waitFor(() => expect(world.engine.holding).toBe(false));
+    onList = () => {};
+    expect(await world.engine.history()).toEqual([]);
+  });
+
+  it("the reloaded plugin holds messages and records a self-update that was rolled back", async () => {
     const holding: boolean[] = [];
-    let looks = 0;
-    const { bb, engine, advance } = await engineFor({ selfUpdate: true }, {}, {
+    const job = { id: "j", pluginId: "auto-update" };
+    const { bb, engine, state } = await engineFor({ selfUpdate: true }, {}, {
       plugins: {
         experimental_updateJobs: {
-          list: async () => {
-            holding.push(reloaded.holding);
-            return ++looks < 3 ? [{ id: "j", pluginId: "auto-update", state: "running" }] : [];
+          list: async () => [],
+          get: async () => {
+            holding.push(engine.holding);
+            return holding.length < 3 ? { ...job, state: "running" } : { ...job, state: "completed", result: { outcome: "rolled-back", detail: "boom", to: { version: "c", label: "0.2.0" } } };
           },
         },
       },
     });
-    const now = 1_000_000 + 15 * MINUTE;
-    const reloaded = new Engine({ bb, getSettings: async () => BASE, onChange: () => {}, now: () => now, pollMs: 1 });
-    advance(15 * MINUTE);
-    expect(await engine.prepareSelfUpdate("0.1.0", "0.2.0")).toBeNull();
-    await reloaded.recover(new AbortController().signal);
+    const inFlight = { key: "plugin:auto-update", kind: "plugin", id: "auto-update", hostId: null, name: "Auto Update", from: "0.1.0", to: "0.2.0", version: "c", jobId: "j" };
+    await bb.storage.kv.set("state", { inFlight });
+    await engine.recover(new AbortController().signal);
     expect(holding).toEqual([true, true, true]);
-    expect(reloaded.holding).toBe(false);
+    expect(engine.holding).toBe(false);
+    expect(await engine.history()).toMatchObject([{ kind: "self", outcome: "rolled-back" }]);
+    expect(state.notifications).toHaveLength(1);
+  });
+
+  it("does not install when a thread starts during the last look at the CLI", async () => {
+    let looks = 0;
+    const world = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
+      hosts: {
+        providerCliStatus: async () => {
+          if (++looks === 2) world.state.running = [{ id: "t", hostId: null }];
+          return { codex: codex("0.180.0", "0.181.0") };
+        },
+      },
+    });
+    await world.engine.check();
+    await world.engine.tick();
+    expect(looks).toBe(2);
+    expect(await world.engine.history()).toEqual([]);
+    expect(await world.engine.snapshot()).toMatchObject({ installing: null, pending: [{ id: "codex" }] });
+  });
+
+  it("looks at the installed version when bb lost the machine during a CLI update", async () => {
+    const lost = async (after: string) => {
+      let current = "0.180.0";
+      let away = false;
+      const { engine } = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
+        hosts: {
+          providerCliStatus: async () => {
+            if (away) { away = false; throw Object.assign(new Error("Host is not connected"), { status: 502 }); }
+            return { codex: codex(current, "0.181.0") };
+          },
+          installProviderCli: async () => { away = true; current = after; throw new Error("connection lost"); },
+        },
+      });
+      await engine.check();
+      await engine.tick();
+      return (await engine.history())[0];
+    };
+    expect(await lost("0.181.0")).toMatchObject({ outcome: "updated" });
+    expect(await lost("0.180.0")).toMatchObject({ outcome: "failed", detail: "connection lost" });
   });
 
   it("applies a setting that changes during a check or between two installs", async () => {
