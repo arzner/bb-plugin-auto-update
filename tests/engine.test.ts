@@ -217,6 +217,17 @@ describe("an install never surprises", () => {
     expect((await engine.check()).pending).toHaveLength(1);
   });
 
+  it("an error in the last look at the threads leaves no install behind", async () => {
+    let armed = false;
+    const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+      threads: { listRunning: async () => { if (armed && engine.holding) throw new Error("bb is gone"); return []; } },
+    });
+    await engine.check();
+    armed = true;
+    await expect(engine.tick()).rejects.toThrow("bb is gone");
+    expect(await engine.snapshot()).toMatchObject({ installing: null, pending: [{ id: "one" }] });
+  });
+
   it("asks bb to look at waiting messages only when it held some", async () => {
     const { engine, bb } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] });
     const recheck = vi.spyOn(bb.experimental_hooks, "recheck");
@@ -313,13 +324,17 @@ describe("an install never surprises", () => {
     const lost = async (after: string) => {
       let current = "0.180.0";
       let away = false;
-      const { engine } = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
+      let looks = 0;
+      let lostIt = false;
+      const { engine, advance } = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
         hosts: {
           providerCliStatus: async () => {
             if (away) { away = false; throw Object.assign(new Error("Host is not connected"), { status: 502 }); }
+            if (lostIt && ++looks === 3) current = after;
+            if (lostIt) { expect(engine.holding).toBe(true); advance(MINUTE / 2); }
             return { codex: codex(current, "0.181.0") };
           },
-          installProviderCli: async () => { away = true; current = after; throw new Error("connection lost"); },
+          installProviderCli: async () => { away = true; lostIt = true; throw new Error("connection lost"); },
         },
       });
       await engine.check();
@@ -424,6 +439,27 @@ describe("failures", () => {
     const failed = await recovered({ state: "failed", error: "no network" }, twice);
     expect(failed.entry).toMatchObject({ outcome: "failed" });
     expect(failed.state).toMatchObject({ inFlight: null, failures: { "plugin:one": { attempts: 3, final: true } } });
+  });
+
+  it("finds a rollback after bb restarted, and keeps the first deadline for messages", async () => {
+    const lastFailure = { version: "c", detail: "boom" };
+    const plugins = [{ id: "one", name: "one", version: "0.9.0", enabled: true, updateState: { lastFailure } }];
+    const holding: boolean[] = [];
+    const { engine, bb } = await engineFor({}, { plugins }, {
+      plugins: { experimental_updateJobs: { list: async () => [], get: async () => { holding.push(engine.holding); throw Object.assign(new Error("unknown job"), { status: 404 }); } } },
+    });
+    const inFlight = { key: "plugin:one", kind: "plugin", id: "one", hostId: null, name: "one", from: "0.9.0", to: "1.0.0", version: "c", jobId: "j", holdUntil: 1 };
+    await bb.storage.kv.set("state", { inFlight });
+    await engine.recover(new AbortController().signal);
+    expect(await engine.history()).toMatchObject([{ outcome: "rolled-back", detail: "boom" }]);
+    expect(holding).toEqual([false]);
+  });
+
+  it("says why it does not update itself", async () => {
+    const { engine, bb } = await engineFor({ selfUpdate: true }, { updates: [pluginUpdate("auto-update", "0.1.0", "0.2.0")] });
+    expect(await engine.check()).toMatchObject({ pending: [], held: [] });
+    await bb.storage.kv.set("state", { failures: { "plugin:auto-update": { version: "commit-0.2.0", attempts: 3, final: true } } });
+    expect(await engine.check()).toMatchObject({ pending: [], held: [{ id: "auto-update", reason: expect.stringContaining("failed to install") }] });
   });
 
   it("tries a failing version three times, then waits for a newer one", async () => {

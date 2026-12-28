@@ -101,6 +101,10 @@ class World {
     mkdirSync(shell);
     writeFileSync(join(shell, "sh"), '#!/bin/sh\nfor last; do :; done\nexec /bin/sh -c "$last"\n');
     chmodSync(join(shell, "sh"), 0o755);
+    // Where they cannot run (noexec, or a path that PATH cannot hold), bb would fall back to the real ones.
+    for (const [file, args] of [[join(bin, "codex"), ["--version"]], [join(bin, "claude"), ["--version"]], [join(shell, "sh"), ["-lc", "true"]]] as const) {
+      if (file.includes(delimiter) || (await run(file, [...args], allowListed(process.env), 10_000)).code !== 0) throw new Error("the temporary directory cannot hold programs; set TMPDIR to another one");
+    }
     // ~/.local/bin holds the real CLIs on a developer's machine.
     const path = (allowListed(process.env).PATH ?? "").split(delimiter).filter((entry) => !entry.endsWith("/.local/bin"));
     const bb = await ThrowawayBb.prepare({

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -127,7 +127,7 @@ describe("the self-update automation", () => {
   });
 
   /** Runs the real script against a stand-in `bb` that logs its calls. */
-  function runScript(options: { listed?: object[]; status?: string; lastFailure?: object; entry?: object; allowMajor?: string; running?: number; answer?: object | string; updateFails?: boolean }) {
+  function runScript(options: { listed?: object[]; status?: string; lastFailure?: object; entry?: object; allowMajor?: string; running?: number; answer?: object | string; updateFails?: boolean; owner?: string; attempts?: number }) {
     const dir = mkdtempSync(join(tmpdir(), "self-update-"));
     const log = join(dir, "calls");
     const bb = join(dir, "bb");
@@ -141,6 +141,8 @@ describe("the self-update automation", () => {
       "automation delete auto_1 --project proj_personal --yes": "deleted",
     };
     writeFileSync(log, "");
+    mkdirSync(join(dir, "auto-update-plugin"));
+    if (options.attempts) writeFileSync(join(dir, "auto-update-plugin/attempts.json"), JSON.stringify({ version: "commit-0.2.0", attempts: options.attempts }));
     writeFileSync(
       bb,
       `#!${process.execPath}\nconst args = process.argv.slice(2).join(" ");\nrequire("fs").appendFileSync(${JSON.stringify(log)}, args + "\\n");\n` +
@@ -150,10 +152,12 @@ describe("the self-update automation", () => {
     const { stdout, stderr, status: exitCode } = spawnSync(process.execPath, ["-e", SELF_UPDATE_SCRIPT], {
       cwd: dir,
       encoding: "utf8",
-      env: { BB_CLI: bb, BB_AUTOMATION_ID: "auto_1", BB_PROJECT_ID: "proj_personal", AUTO_UPDATE_PLUGIN_ID: "auto-update", AUTO_UPDATE_ALLOW_MAJOR: options.allowMajor ?? "0" },
+      env: { BB_CLI: bb, BB_AUTOMATION_ID: "auto_1", BB_PROJECT_ID: "proj_personal", AUTO_UPDATE_PLUGIN_ID: options.owner ?? "auto-update", AUTO_UPDATE_ALLOW_MAJOR: options.allowMajor ?? "0" },
     });
     const calls = readFileSync(log, "utf8");
-    return { stdout, stderr, exitCode, calls, updated: calls.includes("plugin update") };
+    const file = join(dir, "auto-update-plugin/attempts.json");
+    const attempts = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
+    return { stdout, stderr, exitCode, calls, attempts, updated: calls.includes("plugin update") };
   }
   const entry = pluginUpdate("auto-update", "0.1.0", "0.2.0");
 
@@ -174,11 +178,19 @@ describe("the self-update automation", () => {
     const status = "error";
     expect(runScript({ entry, status, running: 1 }).updated).toBe(false);
     expect(runScript({ entry, status, lastFailure: { version: "commit-0.2.0" } }).updated).toBe(false);
-    expect(runScript({ entry, status, updateFails: true }).exitCode).not.toBe(0);
+    const failed = runScript({ entry, status, updateFails: true, attempts: 2 });
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.attempts).toEqual({ version: "commit-0.2.0", attempts: 3 });
+    expect(runScript({ entry, status, attempts: 3 }).updated).toBe(false);
+    expect(runScript({ entry: pluginUpdate("auto-update", "0.1.0", "0.3.0"), status, attempts: 3 }).updated).toBe(true);
     const major = pluginUpdate("auto-update", "0.9.0", "1.0.0");
     expect(runScript({ entry: major, status }).updated).toBe(false);
     expect(runScript({ entry: major, status, allowMajor: "1" }).updated).toBe(true);
     expect(runScript({ entry: pluginUpdate("auto-update", "0.9.0", "next"), status }).updated).toBe(false);
+  });
+
+  it("the script does nothing without our marker", () => {
+    for (const owner of ["", "other"]) expect(runScript({ listed: [{ id: "third" }], owner }).calls).toBe("");
   });
 
   it("the script deletes its automation after an uninstall", () => {

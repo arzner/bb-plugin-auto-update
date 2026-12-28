@@ -24,12 +24,24 @@ const ID_KEY = "self-update-automation";
  */
 export const SELF_UPDATE_SCRIPT = `// Created by the Auto Update plugin. Turn off "Update this plugin" in its settings to remove it.
 const { execFileSync } = process.getBuiltinModule("node:child_process");
-const id = process.env.AUTO_UPDATE_PLUGIN_ID;
+const fs = process.getBuiltinModule("node:fs");
+const id = "auto-update";
 const bb = (...args) =>
   execFileSync(process.env.BB_CLI || "bb", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
 const json = (...args) => JSON.parse(bb(...args, "--json"));
 const removeAutomation = () => bb("automation", "delete", process.env.BB_AUTOMATION_ID, "--project", process.env.BB_PROJECT_ID, "--yes");
 const major = (label) => Number(/^v?(\\d+)\\.\\d+\\.\\d+/.exec(label)?.[1] ?? NaN);
+
+// All script automations share the working directory, hence the own folder.
+const DIR = "auto-update-plugin";
+const FILE = DIR + "/attempts.json";
+function countAttempts(version) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    if (saved.version === version) return saved.attempts;
+  } catch {}
+  return 0;
+}
 
 function askPlugin() {
   const { update, reason } = json("auto-update", "self-update");
@@ -50,10 +62,15 @@ function rescue(plugin) {
   const running = json("updates", "status").appUpdate?.runningThreadCount;
   if (typeof running !== "number") throw new Error("bb did not say how many threads run");
   if (running > 0) return console.log("Not updating now: " + running + " thread(s) running");
+  const attempts = countAttempts(next.version);
+  if (attempts >= 3) return console.log("Not updating to " + next.label + ": it failed three times");
+  fs.mkdirSync(DIR, { recursive: true });
+  fs.writeFileSync(FILE, JSON.stringify({ version: next.version, attempts: attempts + 1 }));
   console.log(bb("plugin", "update", id, "--yes").trim());
 }
 
 function main() {
+  if (process.env.AUTO_UPDATE_PLUGIN_ID !== id) return console.log("AUTO_UPDATE_PLUGIN_ID was changed, so this script does nothing");
   const plugins = json("plugin", "list").plugins;
   if (!Array.isArray(plugins) || plugins.length === 0 || !plugins.every((entry) => typeof entry.id === "string")) throw new Error("unexpected plugin list from bb");
   const plugin = plugins.find((entry) => entry.id === id);
