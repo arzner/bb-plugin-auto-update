@@ -217,6 +217,20 @@ describe("an install never surprises", () => {
     expect((await engine.check()).pending).toHaveLength(1);
   });
 
+  it("a thread event counts more than an older answer without threads", async () => {
+    let armed = false;
+    const world = await engineFor({ pluginUpdates: "all", selfUpdate: true, idleMinutes: 0 }, { updates: [two[0]!, own] }, {
+      // The event arrives while the empty answer is on its way.
+      threads: { listRunning: async () => { if (armed && world.engine.holding) world.engine.noteActivity(); return []; } },
+    });
+    world.engine.requestInstall((await world.engine.check()).pending, false);
+    armed = true;
+    await world.engine.tick();
+    expect((await world.engine.startSelfUpdate()).reason).toContain("in use");
+    expect(await world.engine.history()).toEqual([]);
+    expect(await world.engine.snapshot()).toMatchObject({ installing: null, pending: [{ id: "one" }] });
+  });
+
   it("an error in the last look at the threads leaves no install behind", async () => {
     let armed = false;
     const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
@@ -442,17 +456,20 @@ describe("failures", () => {
   });
 
   it("finds a rollback after bb restarted, and keeps the first deadline for messages", async () => {
-    const lastFailure = { version: "c", detail: "boom" };
+    const lastFailure = { version: "c", detail: "boom", at: 500 };
     const plugins = [{ id: "one", name: "one", version: "0.9.0", enabled: true, updateState: { lastFailure } }];
     const holding: boolean[] = [];
     const { engine, bb } = await engineFor({}, { plugins }, {
       plugins: { experimental_updateJobs: { list: async () => [], get: async () => { holding.push(engine.holding); throw Object.assign(new Error("unknown job"), { status: 404 }); } } },
     });
-    const inFlight = { key: "plugin:one", kind: "plugin", id: "one", hostId: null, name: "one", from: "0.9.0", to: "1.0.0", version: "c", jobId: "j", holdUntil: 1 };
+    const inFlight = { key: "plugin:one", kind: "plugin", id: "one", hostId: null, name: "one", from: "0.9.0", to: "1.0.0", version: "c", jobId: "j", startedAt: 400, holdUntil: 1 };
     await bb.storage.kv.set("state", { inFlight });
     await engine.recover(new AbortController().signal);
     expect(await engine.history()).toMatchObject([{ outcome: "rolled-back", detail: "boom" }]);
     expect(holding).toEqual([false]);
+    await bb.storage.kv.set("state", { inFlight: { ...inFlight, startedAt: 600 } });
+    await engine.recover(new AbortController().signal);
+    expect((await engine.history())[0]).toMatchObject({ outcome: "interrupted" });
   });
 
   it("says why it does not update itself", async () => {

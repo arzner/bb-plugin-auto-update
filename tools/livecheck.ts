@@ -85,6 +85,15 @@ class World {
 
   static async create(port: number): Promise<World> {
     const dir = mkdtempSync(join(tmpdir(), "bb-auto-update-world-"));
+    try {
+      return await World.setUp(dir, port);
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  private static async setUp(dir: string, port: number): Promise<World> {
     const bin = join(dir, "bin");
     const version = join(dir, "codex-version");
     mkdirSync(bin);

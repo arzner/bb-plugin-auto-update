@@ -61,7 +61,7 @@ interface State {
   pending: Update[];
   held: Held[];
   failures: Record<string, Failure>;
-  inFlight: (Update & { jobId?: string; holdUntil?: number }) | null;
+  inFlight: (Update & { jobId?: string; startedAt?: number; holdUntil?: number }) | null;
   ownVersion: string | null;
 }
 
@@ -218,7 +218,8 @@ export class Engine {
 
           if (!(await this.isIdle())) return wait("bb is in use");
           this.hold();
-          if (this.isSettling || !(await this.isIdle()) || !(await this.claim(update, state, state, settingsVersion, false))) {
+          const activity = this.activity;
+          if (this.isSettling || !(await this.isIdle()) || !(await this.claim(update, state, state, settingsVersion, activity))) {
             return wait("bb is in use or the settings changed");
           }
           result = await this.attempt(update, async () => {
@@ -239,20 +240,21 @@ export class Engine {
   }
 
   /**
-   * Notes the install before it starts, for `recover`. Call it right after the
-   * last look at the threads: false, with `before` restored, when something
-   * happened since then.
+   * Notes the install before it starts, for `recover`. False, with `before`
+   * restored, when something happened since `activity` was read. Read it before
+   * the last look at the threads: that answer can be older than an event. Null
+   * ignores threads.
    */
-  private async claim(update: Update, before: State, after: State, settingsVersion: number, force: boolean): Promise<boolean> {
-    const activity = this.activity;
-    await this.write({ ...after, inFlight: { ...update, holdUntil: this.holdUntil } });
-    if ((force || activity === this.activity) && settingsVersion === this.settingsVersion && !this.stopped) return true;
+  private async claim(update: Update, before: State, after: State, settingsVersion: number, activity: number | null): Promise<boolean> {
+    await this.write({ ...after, inFlight: { ...update, startedAt: this.now(), holdUntil: this.holdUntil } });
+    if ((activity === null || activity === this.activity) && settingsVersion === this.settingsVersion && !this.stopped) return true;
     await this.write(before);
     return false;
   }
 
   private async noteJob(update: Update, jobId: string): Promise<void> {
-    await this.write({ ...(await this.read()), inFlight: { ...update, jobId, holdUntil: this.holdUntil } });
+    const state = await this.read();
+    await this.write({ ...state, inFlight: { ...update, startedAt: state.inFlight?.startedAt, jobId, holdUntil: this.holdUntil } });
   }
 
   private hold(): void {
@@ -355,16 +357,16 @@ export class Engine {
     return new Promise((resolve) => setTimeout(resolve, this.options.pollMs ?? 1000));
   }
 
-  private async cliVersion(update: Update): Promise<string | null> {
-    return (await this.bb.sdk.hosts.providerCliStatus({ hostId: update.hostId!, refresh: true }))[update.id]?.currentVersion ?? null;
+  private async cliVersion(update: Update, signal?: AbortSignal): Promise<string | null> {
+    return (await this.bb.sdk.hosts.providerCliStatus({ hostId: update.hostId!, refresh: true, ...(signal && { signal }) }))[update.id]?.currentVersion ?? null;
   }
 
   /** Its update command may still run on a machine that bb lost for a moment. */
   private async cliArrives(update: Update): Promise<boolean> {
     const deadline = this.now() + MACHINE_WAIT_MS;
-    while (!this.stopped) {
-      if ((await this.cliVersion(update).catch(() => null)) === update.version) return true;
-      if (this.now() >= deadline) return false;
+    while (!this.stopped && this.now() < deadline) {
+      const signal = AbortSignal.timeout(Math.max(1, deadline - this.now()));
+      if ((await this.cliVersion(update, signal).catch(() => null)) === update.version) return true;
       await this.pause();
     }
     return false;
@@ -522,7 +524,8 @@ export class Engine {
             continue;
           }
           // The recheck can take a while, and "Send now" skips the hold: look once more, right before the start.
-          if ((await busy()) || !(await this.claim(update, state, { ...state, pending }, this.checkedVersion, force))) break;
+          const activity = force ? null : this.activity;
+          if ((await busy()) || !(await this.claim(update, state, { ...state, pending }, this.checkedVersion, activity))) break;
           // One request, one attempt.
           this.request?.updates.delete(releaseKey(update));
           this.bb.log.info(`Updating ${update.name} ${update.from} -> ${update.to}`);
@@ -635,14 +638,15 @@ export class Engine {
   }
 
   /** The job is gone, so only the installed version can tell. */
-  private async lookUp(update: Update): Promise<HistoryEntry> {
+  private async lookUp(update: Update & { startedAt?: number }): Promise<HistoryEntry> {
     if (update.kind === "cli" ? await this.cliArrives(update) : await this.isInstalled(update).catch(() => false)) {
       return this.entry(update, "updated", null);
     }
     if (update.kind === "plugin") {
-      const { plugins } = await this.bb.sdk.plugins.list();
-      const failure = plugins.find((plugin) => plugin.id === update.id)?.updateState?.lastFailure;
-      if (failure?.version === update.version) return this.entry(update, "rolled-back", failure.detail ?? null);
+      const listed = await this.bb.sdk.plugins.list().catch(() => null);
+      const failure = listed?.plugins.find((plugin) => plugin.id === update.id)?.updateState?.lastFailure;
+      // An older rollback of the same version says nothing about this attempt.
+      if (failure?.version === update.version && failure.at >= (update.startedAt ?? 0)) return this.entry(update, "rolled-back", failure.detail ?? null);
     }
     return this.entry(update, "interrupted", "bb or this plugin restarted during the update; the next check looks again");
   }
