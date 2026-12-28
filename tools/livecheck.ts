@@ -187,9 +187,17 @@ class World {
 
   /** Throws unless bb sees the stand-ins: a real CLI of this machine must never be updated. */
   async requireStandIns(): Promise<void> {
-    const { machines } = await this.json<{ machines: { providerStatus: Record<string, { executablePath: string | null; currentVersion: string | null }> }[] }>("updates", "status");
+    type Cli = { executablePath: string | null; currentVersion: string | null };
+    const look = async () => (await this.json<{ machines: { providerStatus?: Record<string, Cli> }[] }>("updates", "status")).machines;
+    const found = (machines: Awaited<ReturnType<typeof look>>, provider: string) => machines[0]?.providerStatus?.[provider];
+    let machines = await look();
+    // Right after the start the machine is not connected yet.
+    for (let tries = 0; tries < 30 && Object.keys(STAND_INS).some((provider) => !found(machines, provider)?.executablePath); tries += 1) {
+      await sleep(1000);
+      machines = await look();
+    }
     for (const [provider, version] of Object.entries(STAND_INS)) {
-      const cli = machines[0]?.providerStatus[provider];
+      const cli = found(machines, provider);
       if (machines.length !== 1 || cli?.currentVersion !== version || !cli.executablePath?.startsWith(join(this.dir, "bin"))) {
         throw new Error(`the throwaway bb does not use the stand-in for ${provider}; no CLI was updated`);
       }
