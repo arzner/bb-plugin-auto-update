@@ -1,0 +1,66 @@
+{
+  "name": "bb-plugin-auto-update",
+  "version": "0.1.0",
+  "description": "Automatically update your plugins, Codex and Claude Code while bb is idle, the way bb updates itself.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Alexander Arzner",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arzner/bb-plugin-auto-update.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "auto-update",
+    "updates",
+    "plugins",
+    "codex",
+    "claude-code"
+  ],
+  "engines": {
+    "bb": ">=0.52.0",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Auto Update",
+    "description": "Automatically update your plugins, Codex and Claude Code while bb is idle, the way bb updates itself.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./src/server.ts",
+    "app": "./src/app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "utilities",
+    "screenshots": [
+      "./screenshots/updates.png",
+      "./screenshots/settings.png",
+      "./screenshots/self-update.png"
+    ]
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "livecheck": "node --import ./tools/register-ts.mjs tools/livecheck.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.11.1",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.27",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.12"
+  }
+}
