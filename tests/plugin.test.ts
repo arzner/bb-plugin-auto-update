@@ -48,6 +48,19 @@ describe("the command", () => {
     }
   });
 
+  it("applies commands in the order they came, also when a machine is slow", async () => {
+    let answer = () => {};
+    const providerCliStatus = () => new Promise((resolve) => (answer = () => resolve({ pi: codex("1.0.0", "1.0.0") })));
+    const { status, cli } = await start({}, {}, { hosts: { providerCliStatus } });
+    const on = cli("on", "clis", "--ids", "pi");
+    const off = cli("off", "clis");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    answer();
+    expect((await on).exitCode).toBe(0);
+    await off;
+    expect((await status()).selection.clis).toEqual([]);
+  });
+
   it("run --force installs while a thread runs", async () => {
     const { harness, cli, history } = await start(
       { clis: ["codex"] },

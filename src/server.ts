@@ -63,9 +63,11 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
 
   let choosing: Promise<unknown> = Promise.resolve();
   /** One change at a time, so two commands do not overwrite each other. */
-  function choose(change: (selection: Selection) => Selection): Promise<void> {
+  function choose(change: (selection: Selection) => Selection, check?: (selection: Selection) => Promise<void>): Promise<void> {
     const done = choosing.then(async () => {
       const before = await getSelection();
+      // In the queue too: a slow check must not let a later command go first.
+      await check?.(before);
       const after = normalize(change(before));
       // A change without effect must not cancel a requested install.
       if (sameSelection(before, after)) return;
@@ -79,9 +81,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   }
 
   /** A mistyped ID must not pass as an exception or as turned off. */
-  async function requireKnown(target: (typeof TARGETS)[number], ids: string[] | null): Promise<void> {
-    if (ids === null || target === "self") return;
-    const selection = await getSelection();
+  async function requireKnown(target: "plugins" | "clis", ids: string[] | null, selection: Selection): Promise<void> {
+    if (ids === null) return;
+    // No need to wait for the machines.
+    if (target === "clis" && ids.every((id) => DEFAULT_CLIS.includes(id) || selection.clis.includes(id))) return;
     const rows = target === "plugins" ? await listPlugins(bb, selection) : (await listClis(bb, selection, false)).clis;
     const known = [...rows.map((row) => row.id), ...(target === "clis" ? DEFAULT_CLIS : [])];
     const unknown = ids.filter((id) => !known.includes(id));
@@ -266,12 +269,10 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (options.all === true && (target !== "plugins" || ids !== null)) {
               throw new PluginCliError("--all works only for plugins and without --ids", { code: "invalid_value" });
             }
-            await requireKnown("plugins", except);
-            await requireKnown(target, ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: true });
-            else if (target === "clis") await choose((selection) => chooseClis(selection, ids ?? DEFAULT_CLIS, true));
-            else if (options.all) await choose((selection) => choosePlugins({ ...selection, everyPlugin: true, plugins: {} }, except ?? [], false));
-            else if (ids !== null) await choose((selection) => choosePlugins(selection, ids, true));
+            else if (target === "clis") await choose((selection) => chooseClis(selection, ids ?? DEFAULT_CLIS, true), (selection) => requireKnown("clis", ids, selection));
+            else if (options.all) await choose((selection) => choosePlugins({ ...selection, everyPlugin: true, plugins: {} }, except ?? [], false), (selection) => requireKnown("plugins", except, selection));
+            else if (ids !== null) await choose((selection) => choosePlugins(selection, ids, true), (selection) => requireKnown("plugins", ids, selection));
             else throw new PluginCliError("say which plugins", { code: "no_plugins", hint: "Pass --ids <id,id> or --all." });
             return { exitCode: 0, stdout: `Automatic updates for ${ids?.join(", ") ?? target} are on.` };
           },
@@ -283,10 +284,9 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           async run({ positionals, options }) {
             const target = parseTarget(positionals.target);
             const ids = idsFor(target, options.ids);
-            await requireKnown(target, ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: false });
-            else if (target === "clis") await choose((selection) => (ids === null ? { ...selection, clis: [] } : chooseClis(selection, ids, false)));
-            else await choose((selection) => (ids === null ? { ...selection, everyPlugin: false, plugins: {} } : choosePlugins(selection, ids, false)));
+            else if (target === "clis") await choose((selection) => (ids === null ? { ...selection, clis: [] } : chooseClis(selection, ids, false)), (selection) => requireKnown("clis", ids, selection));
+            else await choose((selection) => (ids === null ? { ...selection, everyPlugin: false, plugins: {} } : choosePlugins(selection, ids, false)), (selection) => requireKnown("plugins", ids, selection));
             return { exitCode: 0, stdout: `Automatic updates for ${ids?.join(", ") ?? target} are off.` };
           },
         }),
