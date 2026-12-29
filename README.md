@@ -10,7 +10,7 @@ Installs updates for your plugins, Codex and Claude Code while bb is idle, the w
 bb plugin install auto-update
 ```
 
-Then choose what to update in Settings → Auto Update, or with the commands below.
+Then tick what to update in Settings → Auto Update, or use the commands below.
 
 ## How it works
 
@@ -19,40 +19,42 @@ Then choose what to update in Settings → Auto Update, or with the commands bel
 3. Installs the updates one by one. New messages wait in the queue meanwhile.
 4. Records each result and sends a push notification.
 
+## What to update
+
+The list in the settings shows every installed plugin that bb does not update itself, and every command-line tool found on your machines. Tick single ones, or tick "All plugins, also ones you install later" and untick the exceptions. Nothing changes until you press **Save**.
+
 ## Settings
 
 | Setting | Default | |
 | --- | --- | --- |
-| Update plugins | Off | Off, only listed plugins, or all plugins |
-| Plugins to update | empty | Comma-separated plugin IDs |
 | Install major plugin versions | Off | 1.x to 2.x waits for you |
-| Update Codex and Claude Code | Off | On every connected machine |
-| CLIs to update | `codex, claude-code` | Provider IDs |
 | Update this plugin | Off | Adds a nightly script to Automations |
 | Idle minutes before installing | 15 | 0 to 1440 |
 | Notify about results | On | Uses the Push notifications plugin |
 
 ## Screenshots
 
-| Settings | Updates | Self-update |
-| --- | --- | --- |
-| ![Settings](screenshots/settings.png) | ![Updates](screenshots/updates.png) | ![Automation](screenshots/self-update.png) |
+| Settings | Self-update |
+| --- | --- |
+| ![Settings](screenshots/settings.png) | ![Automation](screenshots/self-update.png) |
 
 ## Commands
 
 ```sh
 bb auto-update status
 bb auto-update on plugins --ids my-plugin,other-plugin
-bb auto-update on clis
+bb auto-update on plugins --all [--except my-plugin]
+bb auto-update on clis [--ids codex]
 bb auto-update on self
-bb auto-update off <plugins|clis|self>
+bb auto-update off <plugins|clis> [--ids my-plugin]
+bb auto-update off self
 bb auto-update run [--force]
 bb auto-update history
 ```
 
 ## Limits
 
-- Plugins run with full access to bb. An automatic update installs code nobody reviewed, so list only plugins you trust.
+- Plugins run with full access to bb. An automatic update installs code nobody reviewed, so tick only plugins you trust.
 - Messages sent with **Send now**, edited messages and compaction skip the queue, so they can start a turn during an install. So can a message that other plugins delay for more than a minute, if you set the idle time to 0.
 - Messages wait for at most 20 minutes per install, even if it takes longer.
 - While bb swaps this plugin for its own new version, nothing holds messages for a moment.

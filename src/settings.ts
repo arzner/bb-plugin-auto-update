@@ -2,38 +2,11 @@ import type { PluginSettingDescriptors } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const SETTINGS = {
-  pluginUpdates: {
-    type: "select",
-    label: "Update plugins",
-    description:
-      "Plugins run with full access to bb, so an automatic update installs new code without a review. Built-in plugins update with bb.",
-    options: ["off", "listed", "all"],
-    experimental_optionLabels: { off: "Off", listed: "Listed plugins", all: "All plugins" },
-    default: "off",
-  },
-  pluginIds: {
-    type: "string",
-    label: "Plugins to update",
-    description: "Comma-separated plugin IDs, used with “Listed plugins”.",
-    default: "",
-  },
   allowMajor: {
     type: "boolean",
     label: "Install major plugin versions",
     description: "When off, a new major version (1.x to 2.x) waits for you to install it.",
     default: false,
-  },
-  cliUpdates: {
-    type: "boolean",
-    label: "Update Codex and Claude Code",
-    description: "Runs each CLI's own update command on every connected machine. A failed CLI update is not rolled back.",
-    default: false,
-  },
-  cliProviders: {
-    type: "string",
-    label: "CLIs to update",
-    description: "Comma-separated provider IDs.",
-    default: "codex, claude-code",
   },
   selfUpdate: {
     type: "boolean",
@@ -56,12 +29,21 @@ export const SETTINGS = {
   },
 } satisfies PluginSettingDescriptors;
 
-export interface Settings {
-  pluginUpdates: string;
-  pluginIds: string;
+/** Saved in the "What to update" list or with `bb auto-update on|off`; bb's settings form has no list with checkboxes. */
+export const selectionSchema = z.object({
+  /** For every plugin without its own choice in `plugins`, also ones installed later. */
+  everyPlugin: z.boolean(),
+  plugins: z.record(z.string(), z.boolean()),
+  /** Provider IDs. */
+  clis: z.array(z.string()),
+});
+export type Selection = z.infer<typeof selectionSchema>;
+
+export const NOTHING: Selection = { everyPlugin: false, plugins: {}, clis: [] };
+export const DEFAULT_CLIS = ["codex", "claude-code"];
+
+export interface Settings extends Selection {
   allowMajor: boolean;
-  cliUpdates: boolean;
-  cliProviders: string;
   selfUpdate: boolean;
   idleMinutes: number;
   notify: boolean;
@@ -71,11 +53,28 @@ export function parseIds(value: string): string[] {
   return [...new Set(value.split(/[\s,]+/u).filter((id) => id !== ""))];
 }
 
-export function pluginSelected(settings: Settings, pluginId: string): boolean {
-  if (settings.pluginUpdates === "all") return true;
-  return settings.pluginUpdates === "listed" && parseIds(settings.pluginIds).includes(pluginId);
+export function pluginSelected(selection: Selection, pluginId: string): boolean {
+  return Object.hasOwn(selection.plugins, pluginId) ? selection.plugins[pluginId]! : selection.everyPlugin;
 }
 
-export function cliSelected(settings: Settings, providerId: string): boolean {
-  return settings.cliUpdates && parseIds(settings.cliProviders).includes(providerId);
+export function anyPluginSelected(selection: Selection): boolean {
+  return selection.everyPlugin || Object.values(selection.plugins).includes(true);
+}
+
+export function cliSelected(selection: Selection, providerId: string): boolean {
+  return selection.clis.includes(providerId);
+}
+
+export function choosePlugins(selection: Selection, ids: string[], on: boolean): Selection {
+  return { ...selection, plugins: { ...selection.plugins, ...Object.fromEntries(ids.map((id) => [id, on])) } };
+}
+
+export function chooseClis(selection: Selection, ids: string[], on: boolean): Selection {
+  return { ...selection, clis: [...selection.clis.filter((id) => !ids.includes(id)), ...(on ? ids : [])] };
+}
+
+export function describePlugins({ everyPlugin, plugins }: Selection): string {
+  const ids = Object.keys(plugins).join(", ");
+  if (everyPlugin) return ids === "" ? "all" : `all except ${ids}`;
+  return ids === "" ? "off" : `listed (${ids})`;
 }

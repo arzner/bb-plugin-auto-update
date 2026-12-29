@@ -1,13 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Engine, isMajorUpdate } from "../src/engine.js";
-import type { Settings } from "../src/settings.js";
+import { NOTHING, type Settings } from "../src/settings.js";
 import { codex, pluginUpdate, start } from "./helpers.js";
 
 const MINUTE = 60_000;
 const BASE: Settings = {
-  pluginUpdates: "off", pluginIds: "", allowMajor: false, cliUpdates: false,
-  cliProviders: "codex, claude-code", selfUpdate: false, idleMinutes: 15, notify: true,
+  ...NOTHING, allowMajor: false, selfUpdate: false, idleMinutes: 15, notify: true,
 };
 
 /** An engine on the fake world with a hand-moved clock. */
@@ -24,16 +23,16 @@ afterEach(() => vi.restoreAllMocks());
 describe("what is updated", () => {
   it("updates only listed plugins and never itself", async () => {
     const updates = [pluginUpdate("auto-update", "1.0.0", "1.1.0"), pluginUpdate("one", "1.0.0", "1.1.0"), pluginUpdate("two", "1.0.0", "1.1.0")];
-    const listed = await engineFor({ pluginUpdates: "listed", pluginIds: "one" }, { updates });
+    const listed = await engineFor({ plugins: { one: true } }, { updates });
     expect((await listed.engine.check()).pending.map((update) => update.id)).toEqual(["one"]);
-    const all = await engineFor({ pluginUpdates: "all" }, { updates });
+    const all = await engineFor({ everyPlugin: true }, { updates });
     expect((await all.engine.check()).pending.map((update) => update.id)).toEqual(["one", "two"]);
   });
 
   it("holds back major versions, disabled plugins and versions bb rolled back", async () => {
     const plugin = (id: string, extra: object = {}) => ({ id, name: id, version: "1.0.0", enabled: true, updateState: {}, ...extra });
     const { engine, settings } = await engineFor(
-      { pluginUpdates: "all" },
+      { everyPlugin: true },
       {
         plugins: [plugin("major"), plugin("disabled", { enabled: false }), plugin("broken", { updateState: { lastFailure: { version: "commit-1.1.0" } } })],
         updates: [pluginUpdate("major", "1.9.0", "2.0.0"), pluginUpdate("disabled", "1.0.0", "1.1.0"), pluginUpdate("broken", "1.0.0", "1.1.0")],
@@ -55,7 +54,7 @@ describe("what is updated", () => {
   });
 
   it("reports a CLI that bb cannot update", async () => {
-    const { engine } = await engineFor({ cliUpdates: true }, { cli: { codex: codex("0.180.0", "0.181.0", null) } });
+    const { engine } = await engineFor({ clis: ["codex"] }, { cli: { codex: codex("0.180.0", "0.181.0", null) } });
     const checked = await engine.check();
     expect(checked.pending).toEqual([]);
     expect(checked.held[0]?.reason).toContain("bb cannot update");
@@ -70,7 +69,7 @@ describe("what is updated", () => {
 
 describe("when updates install", () => {
   it("waits until no thread has run for the idle time", async () => {
-    const { engine, state, advance } = await engineFor({ cliUpdates: true }, { cli: { codex: codex("0.180.0", "0.181.0") }, running: [{ id: "t", hostId: null }] });
+    const { engine, state, advance } = await engineFor({ clis: ["codex"] }, { cli: { codex: codex("0.180.0", "0.181.0") }, running: [{ id: "t", hostId: null }] });
     advance(60 * MINUTE);
     await engine.tick();
     expect(await engine.history()).toEqual([]);
@@ -85,7 +84,7 @@ describe("when updates install", () => {
   });
 
   it("a requested install skips the idle time but still waits for running threads", async () => {
-    const { engine, state } = await engineFor({ cliUpdates: true }, { cli: { codex: codex("0.180.0", "0.181.0") }, running: [{ id: "t", hostId: null }] });
+    const { engine, state } = await engineFor({ clis: ["codex"] }, { cli: { codex: codex("0.180.0", "0.181.0") }, running: [{ id: "t", hostId: null }] });
     await engine.check();
     engine.requestInstall((await engine.snapshot()).pending, false);
     await engine.tick();
@@ -97,7 +96,7 @@ describe("when updates install", () => {
 
   it("holds new messages during an install and releases them afterwards, also on failure", async () => {
     let held: boolean | null = null;
-    const world = await engineFor({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
+    const world = await engineFor({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
       plugins: { applyUpdate: async () => { held = world.engine.holding; throw new Error("network down"); } },
     });
     await world.engine.check();
@@ -108,9 +107,9 @@ describe("when updates install", () => {
   });
 
   it("does not install what was turned off after the check", async () => {
-    const { engine, settings, advance } = await engineFor({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] });
+    const { engine, settings, advance } = await engineFor({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] });
     await engine.check();
-    settings.pluginUpdates = "listed";
+    settings.everyPlugin = false;
     engine.settingsChanged();
     advance(15 * MINUTE);
     await engine.tick();
@@ -123,7 +122,7 @@ describe("an install never surprises", () => {
   const two = [pluginUpdate("one", "1.0.0", "1.1.0"), pluginUpdate("two", "1.0.0", "2.0.0")];
 
   it("waits when a message passed the hook just before", async () => {
-    const { engine, advance } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] });
+    const { engine, advance } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] });
     await engine.check();
     engine.noteDispatch();
     await engine.tick();
@@ -135,21 +134,21 @@ describe("an install never surprises", () => {
   });
 
   it("a forced run covers only what it listed and ends when settings change", async () => {
-    const { engine, state, settings } = await engineFor({ pluginUpdates: "all" }, { updates: [two[0]!], running: [{ id: "t", hostId: null }] });
+    const { engine, state, settings } = await engineFor({ everyPlugin: true }, { updates: [two[0]!], running: [{ id: "t", hostId: null }] });
     engine.requestInstall((await engine.check()).pending, true);
     state.updates = [pluginUpdate("one", "1.0.0", "1.2.0")];
     await engine.check();
     await engine.tick();
     expect(await engine.history()).toEqual([]);
     engine.requestInstall((await engine.snapshot()).pending, true);
-    settings.cliUpdates = true;
+    settings.clis = ["codex"];
     engine.settingsChanged();
     await engine.tick();
     expect(await engine.history()).toEqual([]);
   });
 
   it("a forced run is one attempt", async () => {
-    const { engine } = await engineFor({ pluginUpdates: "all" }, { updates: [two[0]!], running: [{ id: "t", hostId: null }] }, {
+    const { engine } = await engineFor({ everyPlugin: true }, { updates: [two[0]!], running: [{ id: "t", hostId: null }] }, {
       plugins: { applyUpdate: async () => { throw new Error("network down"); } },
     });
     engine.requestInstall((await engine.check()).pending, true);
@@ -161,7 +160,7 @@ describe("an install never surprises", () => {
 
   it("looks at the idle time again after waiting for a check", async () => {
     let checks = 0;
-    const world = await engineFor({ pluginUpdates: "all" }, {}, {
+    const world = await engineFor({ everyPlugin: true }, {}, {
       plugins: { checkUpdates: async () => { if (++checks === 2) world.engine.noteActivity(); return [two[0]!]; } },
     });
     await world.engine.check();
@@ -172,7 +171,7 @@ describe("an install never surprises", () => {
 
   it("one machine that is gone does not block the other updates", async () => {
     let gone = false;
-    const { engine } = await engineFor({ cliUpdates: true, pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const { engine } = await engineFor({ clis: ["codex"], everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       hosts: { providerCliStatus: async () => { if (gone) throw new Error("no such machine"); return { codex: codex("0.180.0", "0.181.0") }; } },
       plugins: { checkUpdates: async () => [two[0]!] },
     });
@@ -192,7 +191,7 @@ describe("an install never surprises", () => {
     ];
     const holding: boolean[] = [];
     const next = async () => { holding.push(world.engine.holding); return answers.shift()!(); };
-    const world = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const world = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       plugins: {
         experimental_startUpdate: async () => { throw new Error("connection lost"); },
         experimental_updateJobs: { list: async () => [await next()], get: next },
@@ -205,7 +204,7 @@ describe("an install never surprises", () => {
   });
 
   it("does not blame its version for an update to another one, nor forget its failures", async () => {
-    const { engine, bb } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const { engine, bb } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       plugins: { applyUpdate: async () => ({ outcome: "rolled-back", to: { version: "commit-2.0.0", label: "2.0.0" } }) },
     });
     const failures = { "plugin:one": { version: "commit-1.1.0", attempts: 2, final: false } };
@@ -219,7 +218,7 @@ describe("an install never surprises", () => {
 
   it("a thread event counts more than an older answer without threads", async () => {
     let armed = false;
-    const world = await engineFor({ pluginUpdates: "all", selfUpdate: true, idleMinutes: 0 }, { updates: [two[0]!, own] }, {
+    const world = await engineFor({ everyPlugin: true, selfUpdate: true, idleMinutes: 0 }, { updates: [two[0]!, own] }, {
       // The event arrives while the empty answer is on its way.
       threads: { listRunning: async () => { if (armed && world.engine.holding) world.engine.noteActivity(); return []; } },
     });
@@ -233,7 +232,7 @@ describe("an install never surprises", () => {
 
   it("an error in the last look at the threads leaves no install behind", async () => {
     let armed = false;
-    const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const { engine } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       threads: { listRunning: async () => { if (armed && engine.holding) throw new Error("bb is gone"); return []; } },
     });
     await engine.check();
@@ -243,7 +242,7 @@ describe("an install never surprises", () => {
   });
 
   it("asks bb to look at waiting messages only when it held some", async () => {
-    const { engine, bb } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] });
+    const { engine, bb } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] });
     const recheck = vi.spyOn(bb.experimental_hooks, "recheck");
     await engine.check();
     engine.noteDispatch();
@@ -319,7 +318,7 @@ describe("an install never surprises", () => {
 
   it("does not install when a thread starts during the last look at the CLI", async () => {
     let looks = 0;
-    const world = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
+    const world = await engineFor({ clis: ["codex"], idleMinutes: 0 }, {}, {
       hosts: {
         providerCliStatus: async () => {
           if (++looks === 2) world.state.running = [{ id: "t", hostId: null }];
@@ -340,7 +339,7 @@ describe("an install never surprises", () => {
       let away = false;
       let looks = 0;
       let lostIt = false;
-      const { engine, advance } = await engineFor({ cliUpdates: true, idleMinutes: 0 }, {}, {
+      const { engine, advance } = await engineFor({ clis: ["codex"], idleMinutes: 0 }, {}, {
         hosts: {
           providerCliStatus: async () => {
             if (away) { away = false; throw Object.assign(new Error("Host is not connected"), { status: 502 }); }
@@ -360,7 +359,7 @@ describe("an install never surprises", () => {
   });
 
   it("applies a setting that changes during a check or between two installs", async () => {
-    const world = await engineFor({ pluginUpdates: "all", allowMajor: true, idleMinutes: 0 }, { updates: two }, {
+    const world = await engineFor({ everyPlugin: true, allowMajor: true, idleMinutes: 0 }, { updates: two }, {
       plugins: { applyUpdate: async () => { world.settings.allowMajor = false; world.engine.settingsChanged(); return { applied: true, outcome: "updated" }; } },
     });
     await world.engine.check();
@@ -370,9 +369,9 @@ describe("an install never surprises", () => {
   });
 
   it("does not use a list from before a restart, nor a plugin that was disabled since the check", async () => {
-    const { engine, bb, state } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] });
+    const { engine, bb, state } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] });
     await engine.check();
-    const restarted = new Engine({ bb, getSettings: async () => ({ ...BASE, pluginUpdates: "all", idleMinutes: 0 }), onChange: () => {}, now: () => 1_000_000 });
+    const restarted = new Engine({ bb, getSettings: async () => ({ ...BASE, everyPlugin: true, idleMinutes: 0 }), onChange: () => {}, now: () => 1_000_000 });
     await restarted.tick();
     expect(await restarted.history()).toEqual([]);
     state.plugins[1]!.enabled = false;
@@ -385,7 +384,7 @@ describe("an install never surprises", () => {
     const stop = new AbortController();
     const applied: string[] = [];
     let armed = false;
-    const { engine } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const { engine } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       threads: { listRunning: async () => { if (armed && engine.holding) stop.abort(); return []; } },
       plugins: { applyUpdate: async ({ pluginId }: { pluginId: string }) => { applied.push(pluginId); return { applied: true, outcome: "updated" }; } },
     });
@@ -398,7 +397,7 @@ describe("an install never surprises", () => {
   });
 
   it("does not record an update that somebody else installed first", async () => {
-    const { engine, state } = await engineFor({ pluginUpdates: "all", idleMinutes: 0 }, { updates: [two[0]!] }, {
+    const { engine, state } = await engineFor({ everyPlugin: true, idleMinutes: 0 }, { updates: [two[0]!] }, {
       plugins: { applyUpdate: async () => ({ applied: false, outcome: "current" }) },
     });
     await engine.check();
@@ -408,7 +407,7 @@ describe("an install never surprises", () => {
   });
 
   it("checks again when the CLI has a newer release than the one it found", async () => {
-    const { engine, state } = await engineFor({ cliUpdates: true, idleMinutes: 0 }, { cli: { codex: codex("0.180.0", "0.181.0") } });
+    const { engine, state } = await engineFor({ clis: ["codex"], idleMinutes: 0 }, { cli: { codex: codex("0.180.0", "0.181.0") } });
     await engine.check();
     state.cli = { codex: codex("0.180.0", "0.182.0") };
     await engine.tick();
@@ -420,7 +419,7 @@ describe("an install never surprises", () => {
 
 describe("failures", () => {
   it("run --force keeps the memory of failures", async () => {
-    const { engine } = await engineFor({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
+    const { engine } = await engineFor({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
       plugins: { applyUpdate: async () => ({ applied: false, outcome: "rolled-back", detail: "x".repeat(5000) }) },
     });
     engine.requestInstall((await engine.check()).pending, false);
@@ -480,7 +479,7 @@ describe("failures", () => {
   });
 
   it("tries a failing version three times, then waits for a newer one", async () => {
-    const { engine, state, advance } = await engineFor({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
+    const { engine, state, advance } = await engineFor({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
       plugins: { applyUpdate: async () => { throw new Error("network down"); } },
     });
     for (let hour = 0; hour < 5; hour += 1) {
@@ -494,7 +493,7 @@ describe("failures", () => {
   });
 
   it("does not retry a rolled-back version", async () => {
-    const { engine, advance } = await engineFor({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
+    const { engine, advance } = await engineFor({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, {
       plugins: { applyUpdate: async () => ({ applied: false, outcome: "rolled-back", detail: "boom" }) },
     });
     for (let hour = 0; hour < 3; hour += 1) {
@@ -505,7 +504,7 @@ describe("failures", () => {
   });
 
   it("does not call an update done when the CLI version did not change", async () => {
-    const { engine, advance } = await engineFor({ cliUpdates: true }, { cli: { codex: codex("0.180.0", "0.181.0") } }, {
+    const { engine, advance } = await engineFor({ clis: ["codex"] }, { cli: { codex: codex("0.180.0", "0.181.0") } }, {
       hosts: { installProviderCli: async () => [{ type: "completed", provider: "codex", exitCode: 0, signal: null, success: true }] },
     });
     advance(60 * MINUTE);

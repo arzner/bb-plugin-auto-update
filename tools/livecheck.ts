@@ -256,8 +256,7 @@ async function updates(world: World): Promise<void> {
   check("Everything is off after the install", (await world.status()).plugins === "off");
   await world.cli("auto-update", "on", "plugins", "--ids", "notes,kanban");
   await world.requireStandIns();
-  await world.cli("plugin", "config", "auto-update", "set", "cliProviders", "codex");
-  await world.cli("auto-update", "on", "clis");
+  await world.cli("auto-update", "on", "clis", "--ids", "codex");
   await world.cli("auto-update", "run");
   await world.until("A plugin is updated from its git tag", async () => (await world.versionOf("notes")) === "0.1.1");
   await world.until("Codex is updated by its own command", async () => world.codexVersion() !== STAND_INS.codex && (await world.history()).some((entry) => entry.name === "Codex" && entry.outcome === "updated"));

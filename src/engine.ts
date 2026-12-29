@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-import { cliSelected, pluginSelected, type Settings } from "./settings.js";
+import { anyPluginSelected, cliSelected, pluginSelected, type Settings } from "./settings.js";
 
 export const CHECK_INTERVAL_MS = 60 * 60_000;
 export const FIRST_CHECK_MS = 30_000;
@@ -158,7 +158,7 @@ export class Engine {
   private lastDispatchAt = -Infinity;
   private request: Request | null = null;
   /** Counts settings changes; a list of updates is only valid for the settings it was checked with. */
-  private settingsVersion = 0;
+  settingsVersion = 0;
   private checkedVersion = -1;
   private signal: AbortSignal | undefined;
   private queue: Promise<unknown> = Promise.resolve();
@@ -289,9 +289,11 @@ export class Engine {
   }
 
   async snapshot(): Promise<Snapshot> {
-    const state = await this.read();
     const runningThreads = await this.countRunning();
-    const current = this.listIsCurrent;
+    const version = this.settingsVersion;
+    const wasCurrent = this.listIsCurrent;
+    const state = await this.read();
+    const current = wasCurrent && version === this.settingsVersion;
     return {
       lastCheckAt: state.lastCheckAt,
       problems: current ? state.problems : [],
@@ -381,7 +383,7 @@ export class Engine {
     const before = await this.options.getSettings();
     // Looked up even when everything is off: it keeps the idle time right.
     await this.countRunning();
-    if (before.pluginUpdates === "off" && !before.cliUpdates && !before.selfUpdate) return;
+    if (!anyPluginSelected(before) && before.clis.length === 0 && !before.selfUpdate) return;
     if (this.now() >= this.nextCheckAt) await this.check();
     if (!this.listIsCurrent || this.stopped) return;
     const { pending } = await this.read();
@@ -411,7 +413,7 @@ export class Engine {
         ownVersion = own.version;
       }
 
-      if (settings.pluginUpdates !== "off" || settings.selfUpdate) {
+      if (anyPluginSelected(settings) || settings.selfUpdate) {
         try {
           for (const entry of await this.bb.sdk.plugins.checkUpdates()) {
             if (settings.selfUpdate && entry.id === this.bb.pluginId && entry.outcome === "pinned") {
@@ -450,7 +452,7 @@ export class Engine {
         }
       }
 
-      if (settings.cliUpdates) {
+      if (settings.clis.length > 0) {
         try {
           const hosts = (await this.bb.sdk.hosts.list()).filter((host) => host.status === "connected");
           const results = await Promise.allSettled(

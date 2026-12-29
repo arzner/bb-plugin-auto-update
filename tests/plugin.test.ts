@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { NO_CLICKS, sameSelection, toSelection, withDraft } from "../src/draft.js";
 import { SELF_UPDATE_SCRIPT } from "../src/self-update.js";
 import { codex, pluginUpdate, start } from "./helpers.js";
 
@@ -20,16 +21,49 @@ describe("the command", () => {
     expect((await cli("on", "plugins")).exitCode).not.toBe(0);
     await cli("on", "plugins", "--ids", "one,two");
     await cli("on", "clis");
-    expect(await status()).toMatchObject({ plugins: "listed (one, two)", clis: true });
+    expect(await status()).toMatchObject({ plugins: "listed (one, two)", clis: true, selection: { clis: ["claude-code", "codex"] } });
     await cli("off", "plugins");
     await cli("off", "clis");
     expect(await status()).toMatchObject({ plugins: "off", clis: false });
     expect((await cli("on", "everything")).exitCode).not.toBe(0);
   });
 
+  it("adds and removes single plugins and CLIs", async () => {
+    const { status, cli } = await start({});
+    await cli("on", "plugins", "--ids", "one");
+    await cli("on", "plugins", "--ids", "two");
+    await cli("off", "plugins", "--ids", "one");
+    expect((await status()).plugins).toBe("listed (two)");
+    await cli("on", "plugins", "--all");
+    expect((await status()).plugins).toBe("all");
+    await cli("off", "plugins", "--ids", "one");
+    expect((await status()).plugins).toBe("all except one");
+    await cli("on", "clis");
+    await cli("off", "clis", "--ids", "codex");
+    expect((await status()).selection.clis).toEqual(["claude-code"]);
+    await cli("on", "plugins", "--all", "--except", "two");
+    expect((await status()).plugins).toBe("all except two");
+    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"], ["on", "plugins", "--all", "--except", "One"], ["off", "plugins", "--ids", "typo"], ["off", "clis", "--ids", "Codex"]]) {
+      expect((await cli(...argv)).exitCode).not.toBe(0);
+    }
+  });
+
+  it("applies commands in the order they came, also when a machine is slow", async () => {
+    let answer = () => {};
+    const providerCliStatus = () => new Promise((resolve) => (answer = () => resolve({ pi: codex("1.0.0", "1.0.0") })));
+    const { status, cli } = await start({}, {}, { hosts: { providerCliStatus } });
+    const on = cli("on", "clis", "--ids", "pi");
+    const off = cli("off", "clis");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    answer();
+    expect((await on).exitCode).toBe(0);
+    await off;
+    expect((await status()).selection.clis).toEqual([]);
+  });
+
   it("run --force installs while a thread runs", async () => {
     const { harness, cli, history } = await start(
-      { cliUpdates: true },
+      { clis: ["codex"] },
       { cli: { codex: codex("0.180.0", "0.181.0") }, running: [{ id: "t", hostId: null }] },
     );
     const service = harness.behavior.runService("updater");
@@ -40,8 +74,128 @@ describe("the command", () => {
   });
 });
 
+describe("the picker", () => {
+  const plugin = (id: string, source: string, extra: object = {}) => ({ id, name: id, source, version: "1.0.0", enabled: true, updateState: {}, ...extra });
+
+  it("lists plugins that bb does not update itself, and the CLIs", async () => {
+    const plugins = [
+      plugin("two", "git:x", { enabled: false }), plugin("one", "path:/x", { updateState: { outcome: "pinned" } }),
+      plugin("tasks", "builtin:tasks"), plugin("auto-update", "git:y"),
+    ];
+    const { harness } = await start({ plugins: { two: true }, clis: ["gone"] }, { plugins, cli: { codex: codex("0.180.0", "0.181.0"), pi: { ...codex("1.0.0", "1.0.0"), installed: false } } });
+    expect(await harness.behavior.callRpc("choices", null)).toEqual({
+      everyPlugin: false,
+      plugins: [
+        { id: "one", name: "one", detail: "1.0.0 · pinned, gets no updates", on: false },
+        { id: "two", name: "two", detail: "1.0.0 · disabled", on: true },
+      ],
+      clis: [
+        { id: "codex", name: "Codex", detail: "0.180.0", on: false },
+        { id: "gone", name: "gone", detail: "not found on a connected machine", on: true },
+      ],
+      problems: [],
+    });
+  });
+
+  it("still shows the plugins when a machine does not answer", async () => {
+    const { harness } = await start({}, { plugins: [plugin("one", "git:x")] }, { hosts: { providerCliStatus: async () => { throw new Error("timeout"); } } });
+    expect(await harness.behavior.callRpc("choices", null)).toMatchObject({ plugins: [{ id: "one" }], clis: [], problems: ["machine: timeout"] });
+  });
+
+  it("shows a removed plugin that is still chosen, and a CLI without a version", async () => {
+    const { harness } = await start({ plugins: { gone: true } }, { plugins: [], cli: { codex: { ...codex("1", "1"), currentVersion: null } } });
+    expect(await harness.behavior.callRpc("choices", null)).toMatchObject({
+      plugins: [{ id: "gone", detail: "not installed", on: true }],
+      clis: [{ id: "codex", detail: "unknown version" }],
+    });
+  });
+
+  it("tells rows with the same name apart and works without the machine list", async () => {
+    const same = [plugin("notes", "git:x", { name: "Notes" }), plugin("notes-fork", "git:y", { name: "Notes" }), plugin("tasks", "builtin:tasks")];
+    const { harness, cli } = await start({ clis: ["codex"] }, { plugins: same }, { hosts: { list: async () => { throw new Error("offline"); } } });
+    expect(await harness.behavior.callRpc("choices", null)).toMatchObject({
+      plugins: [{ name: "Notes (notes-fork)" }, { name: "Notes (notes)" }],
+      clis: [{ id: "codex", on: true }],
+      problems: ["Machines: offline"],
+    });
+    await harness.behavior.callRpc("check", null);
+    expect((await cli("on", "plugins", "--all", "--except", "tasks")).exitCode).not.toBe(0);
+  });
+
+  it("status never shows the list of an older choice", async () => {
+    let release = () => {};
+    let slow = false;
+    const listRunning = () => (slow ? new Promise<never[]>((resolve) => (release = () => resolve([]))) : Promise.resolve([]));
+    const { harness, status } = await start({ plugins: { one: true } }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, { threads: { listRunning } });
+    await harness.behavior.callRpc("check", null);
+    expect((await status()).pending).toHaveLength(1);
+    slow = true;
+    const reading = status();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    slow = false;
+    await harness.behavior.callRpc("save", { everyPlugin: false, plugins: { two: true }, clis: [] });
+    await harness.behavior.callRpc("check", null);
+    release();
+    expect(await reading).toMatchObject({ plugins: "listed (two)", pending: [] });
+  });
+
+  it("clicks stay a draft, also when the server sends a new list", () => {
+    const row = (id: string, on: boolean) => ({ id, name: id, detail: "", on });
+    const saved = { everyPlugin: false, plugins: [row("one", true), row("two", false)], clis: [row("codex", false)], problems: [] };
+    expect(toSelection(withDraft(saved, NO_CLICKS))).toEqual({ everyPlugin: false, plugins: { one: true, two: false }, clis: [] });
+    const draft = { everyPlugin: true, plugins: { one: false }, clis: { codex: true } };
+    const newer = { ...saved, plugins: [...saved.plugins, row("three", false)] };
+    expect(toSelection(withDraft(newer, draft))).toEqual({ everyPlugin: true, plugins: { one: false, two: true, three: true }, clis: ["codex"] });
+  });
+
+  it("keeps clicks on rows that went away, and IDs named like object members", () => {
+    const row = (id: string) => ({ id, name: id, detail: "", on: false });
+    const saved = { everyPlugin: false, plugins: [row("constructor")], clis: [row("constructor")], problems: [] };
+    expect(toSelection(withDraft(saved, NO_CLICKS))).toEqual({ everyPlugin: false, plugins: Object.fromEntries([["constructor", false]]), clis: [] });
+    const draft = { everyPlugin: true, plugins: { gone: false }, clis: { away: true } };
+    const shown = toSelection(withDraft(saved, draft));
+    expect(sameSelection(shown, { everyPlugin: true, plugins: { gone: false }, clis: ["away"] })).toBe(true);
+    expect(sameSelection(shown, { everyPlugin: true, plugins: {}, clis: ["away"] })).toBe(false);
+  });
+
+  it("Check now makes the machines look again even when no CLI is picked", async () => {
+    const providerCliStatus = vi.fn(async () => ({}));
+    const { harness } = await start({}, {}, { hosts: { providerCliStatus } });
+    await harness.behavior.callRpc("check", null);
+    expect(providerCliStatus).toHaveBeenCalledWith({ hostId: "host_1", refresh: true });
+  });
+
+  it("saves the whole list at once", async () => {
+    const { harness, status } = await start({});
+    await harness.behavior.callRpc("save", { everyPlugin: true, plugins: { one: false, two: true }, clis: ["codex"] });
+    expect(await status()).toMatchObject({ plugins: "all except one", selection: { everyPlugin: true, plugins: { one: false }, clis: ["codex"] } });
+  });
+
+  it("a choice that changes nothing keeps a requested install", async () => {
+    const { harness, state, cli, history } = await start({ plugins: { one: true } }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")], running: [{ id: "t", hostId: null }] });
+    await cli("run");
+    await cli("off", "plugins", "--ids", "two");
+    state.running = [];
+    const service = harness.behavior.runService("updater");
+    await vi.waitFor(async () => expect(await history()).toHaveLength(1));
+    service.controller.abort();
+    await service.done;
+  });
+
+  it("an unticked plugin that was waiting is not installed", async () => {
+    const { harness, history } = await start({ everyPlugin: true, idleMinutes: 0 }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0"), pluginUpdate("two", "1.0.0", "1.1.0")] });
+    await harness.behavior.callRpc("check", null);
+    await harness.behavior.callRpc("save", { everyPlugin: true, plugins: { one: false }, clis: [] });
+    const service = harness.behavior.runService("updater");
+    await vi.waitFor(async () => expect(await history()).toMatchObject([{ name: "two" }]));
+    service.controller.abort();
+    await service.done;
+    expect(await history()).toHaveLength(1);
+  });
+});
+
 it("the Install button covers only the versions that were on screen", async () => {
-  const { harness, state, history } = await start({ pluginUpdates: "all" }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] });
+  const { harness, state, history } = await start({ everyPlugin: true }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] });
   await harness.behavior.callRpc("check", null);
   state.updates = [pluginUpdate("one", "1.0.0", "1.2.0"), pluginUpdate("two", "1.0.0", "1.1.0")];
   await harness.behavior.callRpc("check", null);
@@ -119,7 +273,7 @@ describe("the self-update automation", () => {
   });
 
   it("the service stops at once, also during a slow check", async () => {
-    const { harness } = await start({ cliUpdates: true }, {}, { threads: { listRunning: () => new Promise(() => {}) } });
+    const { harness } = await start({ clis: ["codex"] }, {}, { threads: { listRunning: () => new Promise(() => {}) } });
     const service = harness.behavior.runService("updater");
     await new Promise((resolve) => setTimeout(resolve, 20));
     service.controller.abort();

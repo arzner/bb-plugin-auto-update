@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-auto-update",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Automatically update your plugins, Codex and Claude Code while bb is idle, the way bb updates itself.",
   "type": "module",
   "license": "MIT",
@@ -36,7 +36,6 @@
   "bbMarketplace": {
     "category": "utilities",
     "screenshots": [
-      "./screenshots/updates.png",
       "./screenshots/settings.png",
       "./screenshots/self-update.png"
     ]

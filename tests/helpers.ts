@@ -1,9 +1,10 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 
 import plugin from "../src/server.js";
+import { NOTHING, type Settings } from "../src/settings.js";
 
 export interface World {
-  plugins: { id: string; name: string; version: string; enabled: boolean; updateState: object }[];
+  plugins: { id: string; name: string; version: string; enabled: boolean; updateState: object; source?: string }[];
   updates: object[];
   cli: Record<string, object>;
   running: { id: string; hostId: string | null }[];
@@ -25,9 +26,9 @@ export function codex(currentVersion: string, latestVersion: string, action: obj
   return { displayName: "Codex", installed: true, currentVersion, latestVersion, needsUpdate: currentVersion !== latestVersion, installAction: action };
 }
 
-export async function start(settings: Record<string, string | number | boolean>, world: Partial<World> = {}, sdk: Record<string, object> = {}) {
+export async function start({ everyPlugin, plugins, clis, ...settings }: Partial<Settings>, world: Partial<World> = {}, sdk: Record<string, object> = {}) {
   const state: World = {
-    plugins: ["auto-update", "one", "two"].map((id) => ({ id, name: id, version: "1.0.0", enabled: true, updateState: {} })),
+    plugins: ["auto-update", "one", "two"].map((id) => ({ id, name: id, version: "1.0.0", enabled: true, updateState: {}, source: `git:${id}` })),
     updates: [],
     cli: {},
     running: [],
@@ -114,6 +115,7 @@ export async function start(settings: Record<string, string | number | boolean>,
       },
     } as never,
   });
+  if (everyPlugin || plugins || clis) await bb.storage.kv.set("selection", { ...NOTHING, ...(everyPlugin && { everyPlugin }), ...(plugins && { plugins }), ...(clis && { clis }) });
   await plugin(bb);
   const cli = async (...argv: string[]) => {
     const result = await harness.behavior.runCli(argv);
