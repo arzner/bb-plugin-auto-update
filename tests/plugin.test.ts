@@ -43,7 +43,7 @@ describe("the command", () => {
     expect((await status()).selection.clis).toEqual(["claude-code"]);
     await cli("on", "plugins", "--all", "--except", "two");
     expect((await status()).plugins).toBe("all except two");
-    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"], ["on", "plugins", "--all", "--except", "One"], ["off", "plugins", "--ids", "typo"]]) {
+    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"], ["on", "plugins", "--all", "--except", "One"], ["off", "plugins", "--ids", "typo"], ["off", "clis", "--ids", "Codex"]]) {
       expect((await cli(...argv)).exitCode).not.toBe(0);
     }
   });
@@ -95,6 +95,35 @@ describe("the picker", () => {
       plugins: [{ id: "gone", detail: "not installed", on: true }],
       clis: [{ id: "codex", detail: "unknown version" }],
     });
+  });
+
+  it("tells rows with the same name apart and works without the machine list", async () => {
+    const same = [plugin("notes", "git:x", { name: "Notes" }), plugin("notes-fork", "git:y", { name: "Notes" }), plugin("tasks", "builtin:tasks")];
+    const { harness, cli } = await start({ clis: ["codex"] }, { plugins: same }, { hosts: { list: async () => { throw new Error("offline"); } } });
+    expect(await harness.behavior.callRpc("choices", null)).toMatchObject({
+      plugins: [{ name: "Notes (notes-fork)" }, { name: "Notes (notes)" }],
+      clis: [{ id: "codex", on: true }],
+      problems: ["Machines: offline"],
+    });
+    await harness.behavior.callRpc("check", null);
+    expect((await cli("on", "plugins", "--all", "--except", "tasks")).exitCode).not.toBe(0);
+  });
+
+  it("status never shows the list of an older choice", async () => {
+    let release = () => {};
+    let slow = false;
+    const listRunning = () => (slow ? new Promise<never[]>((resolve) => (release = () => resolve([]))) : Promise.resolve([]));
+    const { harness, status } = await start({ plugins: { one: true } }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")] }, { threads: { listRunning } });
+    await harness.behavior.callRpc("check", null);
+    expect((await status()).pending).toHaveLength(1);
+    slow = true;
+    const reading = status();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    slow = false;
+    await harness.behavior.callRpc("save", { everyPlugin: false, plugins: { two: true }, clis: [] });
+    await harness.behavior.callRpc("check", null);
+    release();
+    expect(await reading).toMatchObject({ plugins: "listed (two)", pending: [] });
   });
 
   it("clicks stay a draft, also when the server sends a new list", () => {

@@ -3,7 +3,13 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Choice, Choices } from "./contract.js";
 import { cliSelected, pluginSelected, type Selection } from "./settings.js";
 
-const byName = (a: Choice, b: Choice) => a.name.localeCompare(b.name);
+/** Sorted, and with the ID where two rows would look the same. */
+function tidy(rows: Choice[]): Choice[] {
+  const twice = (row: Choice) => rows.some((other) => other !== row && other.name === row.name);
+  return rows.map((row) => (twice(row) ? { ...row, name: `${row.name} (${row.id})` } : row)).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Everything the user can pick, with its current choice. `refresh` makes the machines look for their CLIs again. */
 export async function listChoices(bb: BbPluginApi, selection: Selection, refresh = false): Promise<Choices> {
@@ -11,7 +17,7 @@ export async function listChoices(bb: BbPluginApi, selection: Selection, refresh
   return { everyPlugin: selection.everyPlugin, plugins, clis, problems };
 }
 
-async function listPlugins(bb: BbPluginApi, selection: Selection): Promise<Choice[]> {
+export async function listPlugins(bb: BbPluginApi, selection: Selection): Promise<Choice[]> {
   const { plugins } = await bb.sdk.plugins.list();
   const rows = plugins
     // Built-in plugins update with bb, and this one has its own setting.
@@ -23,17 +29,23 @@ async function listPlugins(bb: BbPluginApi, selection: Selection): Promise<Choic
   // A choice for a removed plugin applies again when it comes back, so it stays visible.
   const known = new Set([bb.pluginId, ...plugins.map((plugin) => plugin.id)]);
   const removed = Object.entries(selection.plugins).filter(([id]) => !known.has(id));
-  return [...rows, ...removed.map(([id, on]) => ({ id, name: id, detail: "not installed", on }))].sort(byName);
+  return tidy([...rows, ...removed.map(([id, on]) => ({ id, name: id, detail: "not installed", on }))]);
 }
 
-async function listClis(bb: BbPluginApi, selection: Selection, refresh: boolean): Promise<{ clis: Choice[]; problems: string[] }> {
+export async function listClis(bb: BbPluginApi, selection: Selection, refresh: boolean): Promise<{ clis: Choice[]; problems: string[] }> {
   const found = new Map<string, { name: string; versions: Set<string> }>();
   const problems: string[] = [];
-  const hosts = (await bb.sdk.hosts.list()).filter((host) => host.status === "connected");
+  const hosts = await bb.sdk.hosts.list().then(
+    (all) => all.filter((host) => host.status === "connected"),
+    (error: unknown) => {
+      problems.push(`Machines: ${message(error)}`);
+      return [];
+    },
+  );
   const results = await Promise.allSettled(hosts.map((host) => bb.sdk.hosts.providerCliStatus({ hostId: host.id, refresh })));
   results.forEach((result, index) => {
     if (result.status === "rejected") {
-      problems.push(`${hosts[index]!.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
+      problems.push(`${hosts[index]!.name}: ${message(result.reason)}`);
       return;
     }
     for (const [id, cli] of Object.entries(result.value)) {
@@ -51,5 +63,5 @@ async function listClis(bb: BbPluginApi, selection: Selection, refresh: boolean)
     detail: [...versions].join(", ") || "unknown version",
     on: cliSelected(selection, id),
   }));
-  return { clis: [...clis, ...away].sort(byName), problems };
+  return { clis: tidy([...clis, ...away]), problems };
 }

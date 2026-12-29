@@ -1,8 +1,8 @@
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 
 import { rpcContract, type Status } from "./contract.js";
-import { Engine, releaseKey, type HistoryEntry } from "./engine.js";
-import { listChoices } from "./choices.js";
+import { Engine, releaseKey, type HistoryEntry, type Snapshot } from "./engine.js";
+import { listChoices, listClis, listPlugins } from "./choices.js";
 import { normalize, sameSelection } from "./draft.js";
 import { SelfUpdate } from "./self-update.js";
 import {
@@ -79,17 +79,27 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
   }
 
   /** A mistyped ID must not pass as an exception or as turned off. */
-  async function requireKnown(ids: string[] | null): Promise<void> {
-    if (ids === null) return;
-    const known = new Set([...(await bb.sdk.plugins.list()).plugins.map((plugin) => plugin.id), ...Object.keys((await getSelection()).plugins)]);
-    const unknown = ids.filter((id) => !known.has(id));
+  async function requireKnown(target: (typeof TARGETS)[number], ids: string[] | null): Promise<void> {
+    if (ids === null || target === "self") return;
+    const selection = await getSelection();
+    const rows = target === "plugins" ? await listPlugins(bb, selection) : (await listClis(bb, selection, false)).clis;
+    const known = [...rows.map((row) => row.id), ...(target === "clis" ? DEFAULT_CLIS : [])];
+    const unknown = ids.filter((id) => !known.includes(id));
     if (unknown.length > 0) {
-      throw new PluginCliError(`not installed: ${unknown.join(", ")}`, { code: "unknown_plugin", hint: "Use the IDs from `bb plugin list`." });
+      const hint = target === "plugins" ? "Use the IDs from `bb plugin list`. Built-in plugins update with bb." : `Known here: ${[...new Set(known)].join(", ")}.`;
+      throw new PluginCliError(`cannot be chosen: ${unknown.join(", ")}`, { code: "unknown_id", hint });
     }
   }
 
   async function status(): Promise<Status> {
-    const [current, snapshot] = await Promise.all([getSettings(), engine.snapshot()]);
+    let version: number;
+    let current: Settings;
+    let snapshot: Snapshot;
+    // Settings and list must belong together.
+    do {
+      version = engine.settingsVersion;
+      [current, snapshot] = await Promise.all([getSettings(), engine.snapshot()]);
+    } while (version !== engine.settingsVersion);
     const self = await selfUpdate.status(current.selfUpdate);
     return {
       plugins: describePlugins(current),
@@ -256,8 +266,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (options.all === true && (target !== "plugins" || ids !== null)) {
               throw new PluginCliError("--all works only for plugins and without --ids", { code: "invalid_value" });
             }
-            await requireKnown(except);
-            if (target === "plugins") await requireKnown(ids);
+            await requireKnown("plugins", except);
+            await requireKnown(target, ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: true });
             else if (target === "clis") await choose((selection) => chooseClis(selection, ids ?? DEFAULT_CLIS, true));
             else if (options.all) await choose((selection) => choosePlugins({ ...selection, everyPlugin: true, plugins: {} }, except ?? [], false));
@@ -273,7 +283,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           async run({ positionals, options }) {
             const target = parseTarget(positionals.target);
             const ids = idsFor(target, options.ids);
-            if (target === "plugins") await requireKnown(ids);
+            await requireKnown(target, ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: false });
             else if (target === "clis") await choose((selection) => (ids === null ? { ...selection, clis: [] } : chooseClis(selection, ids, false)));
             else await choose((selection) => (ids === null ? { ...selection, everyPlugin: false, plugins: {} } : choosePlugins(selection, ids, false)));

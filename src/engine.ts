@@ -158,7 +158,7 @@ export class Engine {
   private lastDispatchAt = -Infinity;
   private request: Request | null = null;
   /** Counts settings changes; a list of updates is only valid for the settings it was checked with. */
-  private settingsVersion = 0;
+  settingsVersion = 0;
   private checkedVersion = -1;
   private signal: AbortSignal | undefined;
   private queue: Promise<unknown> = Promise.resolve();
@@ -289,9 +289,11 @@ export class Engine {
   }
 
   async snapshot(): Promise<Snapshot> {
-    const state = await this.read();
     const runningThreads = await this.countRunning();
-    const current = this.listIsCurrent;
+    const version = this.settingsVersion;
+    const wasCurrent = this.listIsCurrent;
+    const state = await this.read();
+    const current = wasCurrent && version === this.settingsVersion;
     return {
       lastCheckAt: state.lastCheckAt,
       problems: current ? state.problems : [],
