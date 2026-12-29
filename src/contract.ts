@@ -2,10 +2,12 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 import { heldSchema, historySchema, updateSchema } from "./engine.js";
+import { selectionSchema } from "./settings.js";
 
 export const statusSchema = z.object({
   plugins: z.string(),
-  clis: z.string(),
+  clis: z.boolean(),
+  selection: selectionSchema,
   self: z.object({
     on: z.boolean(),
     automationId: z.string().nullable(),
@@ -41,13 +43,8 @@ export const rpcContract = defineRpcContract({
     output: z.object({ status: statusSchema, history: z.array(historySchema) }),
   },
   choices: { input: z.null(), output: choicesSchema },
-  choose: {
-    input: z.discriminatedUnion("target", [
-      z.object({ target: z.literal("everyPlugin"), on: z.boolean() }),
-      z.object({ target: z.enum(["plugin", "cli"]), id: z.string().min(1), on: z.boolean() }),
-    ]),
-    output: z.object({ ok: z.literal(true) }),
-  },
+  /** The whole list at once: nothing installs from a half-made choice. */
+  save: { input: selectionSchema, output: z.object({ ok: z.literal(true) }) },
   check: { input: z.null(), output: z.object({ ok: z.literal(true) }) },
   /** `releaseKey` of every update the user saw. */
   install: { input: z.object({ versions: z.array(z.string()) }), output: z.object({ ok: z.literal(true) }) },

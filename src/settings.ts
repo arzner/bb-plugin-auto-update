@@ -29,7 +29,7 @@ export const SETTINGS = {
   },
 } satisfies PluginSettingDescriptors;
 
-/** Picked in the "What to update" list or with `bb auto-update on|off`; bb's settings form has no list with checkboxes. */
+/** Saved in the "What to update" list or with `bb auto-update on|off`; bb's settings form has no list with checkboxes. */
 export const selectionSchema = z.object({
   /** For every plugin without its own choice in `plugins`, also ones installed later. */
   everyPlugin: z.boolean(),
@@ -65,18 +65,22 @@ export function cliSelected(selection: Selection, providerId: string): boolean {
   return selection.clis.includes(providerId);
 }
 
-/** Only choices that differ from `everyPlugin` are kept. */
+/** Keeps only choices that differ from `everyPlugin`, in a fixed order, so equal selections compare equal. */
+export function normalize({ everyPlugin, plugins, clis }: Selection): Selection {
+  const exceptions = Object.entries(plugins).filter(([, on]) => on !== everyPlugin);
+  return { everyPlugin, plugins: Object.fromEntries(exceptions.sort(([a], [b]) => (a < b ? -1 : 1))), clis: [...new Set(clis)].sort() };
+}
+
 export function choosePlugins(selection: Selection, ids: string[], on: boolean): Selection {
-  const others = Object.entries(selection.plugins).filter(([id]) => !ids.includes(id));
-  return { ...selection, plugins: Object.fromEntries([...others, ...(on === selection.everyPlugin ? [] : ids.map((id) => [id, on] as const))]) };
+  return { ...selection, plugins: { ...selection.plugins, ...Object.fromEntries(ids.map((id) => [id, on])) } };
 }
 
 export function chooseClis(selection: Selection, ids: string[], on: boolean): Selection {
   return { ...selection, clis: [...selection.clis.filter((id) => !ids.includes(id)), ...(on ? ids : [])] };
 }
 
-export function describePlugins(selection: Selection): string {
-  const ids = Object.keys(selection.plugins).filter((id) => selection.plugins[id] !== selection.everyPlugin);
-  if (selection.everyPlugin) return ids.length === 0 ? "all" : `all except ${ids.join(", ")}`;
-  return ids.join(", ") || "off";
+export function describePlugins({ everyPlugin, plugins }: Selection): string {
+  const ids = Object.keys(plugins).join(", ");
+  if (everyPlugin) return ids === "" ? "all" : `all except ${ids}`;
+  return ids === "" ? "off" : `listed (${ids})`;
 }

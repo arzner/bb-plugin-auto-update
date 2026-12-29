@@ -13,14 +13,17 @@ export async function listChoices(bb: BbPluginApi, selection: Selection): Promis
 
 async function listPlugins(bb: BbPluginApi, selection: Selection): Promise<Choice[]> {
   const { plugins } = await bb.sdk.plugins.list();
-  return plugins
+  const rows = plugins
     // Built-in plugins update with bb, and this one has its own setting.
     .filter((plugin) => !plugin.source.startsWith("builtin:") && plugin.id !== bb.pluginId)
     .map((plugin) => {
       const notes = [plugin.version, ...(plugin.enabled ? [] : ["disabled"]), ...(plugin.updateState?.outcome === "pinned" ? ["pinned, gets no updates"] : [])];
       return { id: plugin.id, name: plugin.name ?? plugin.id, detail: notes.join(" · "), on: pluginSelected(selection, plugin.id) };
-    })
-    .sort(byName);
+    });
+  // A choice for a removed plugin applies again when it comes back, so it stays visible.
+  const known = new Set([bb.pluginId, ...plugins.map((plugin) => plugin.id)]);
+  const removed = Object.entries(selection.plugins).filter(([id]) => !known.has(id));
+  return [...rows, ...removed.map(([id, on]) => ({ id, name: id, detail: "not installed", on }))].sort(byName);
 }
 
 async function listClis(bb: BbPluginApi, selection: Selection): Promise<{ clis: Choice[]; problems: string[] }> {
@@ -41,12 +44,12 @@ async function listClis(bb: BbPluginApi, selection: Selection): Promise<{ clis: 
     }
   });
   // A picked CLI stays visible while its machine is away, so it can be unpicked.
-  for (const id of selection.clis) if (!found.has(id)) found.set(id, { name: id, versions: new Set() });
+  const away = selection.clis.filter((id) => !found.has(id)).map((id) => ({ id, name: id, detail: "not found on a connected machine", on: true }));
   const clis = [...found].map(([id, { name, versions }]) => ({
     id,
     name,
-    detail: [...versions].join(", ") || "not found on a connected machine",
+    detail: [...versions].join(", ") || "unknown version",
     on: cliSelected(selection, id),
   }));
-  return { clis: clis.sort(byName), problems };
+  return { clis: [...clis, ...away].sort(byName), problems };
 }

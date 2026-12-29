@@ -5,13 +5,14 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { isClean, NO_CLICKS, toSelection, withDraft } from "../src/draft.js";
 import { SELF_UPDATE_SCRIPT } from "../src/self-update.js";
 import { codex, pluginUpdate, start } from "./helpers.js";
 
 describe("the command", () => {
   it("everything is off by default", async () => {
     const { status, cli } = await start({});
-    expect(await status()).toMatchObject({ plugins: "off", clis: "off", self: { on: false }, idleMinutes: 15 });
+    expect(await status()).toMatchObject({ plugins: "off", clis: false, self: { on: false }, idleMinutes: 15 });
     expect((await cli("run")).exitCode).not.toBe(0);
   });
 
@@ -20,10 +21,10 @@ describe("the command", () => {
     expect((await cli("on", "plugins")).exitCode).not.toBe(0);
     await cli("on", "plugins", "--ids", "one,two");
     await cli("on", "clis");
-    expect(await status()).toMatchObject({ plugins: "one, two", clis: "codex, claude-code" });
+    expect(await status()).toMatchObject({ plugins: "listed (one, two)", clis: true, selection: { clis: ["claude-code", "codex"] } });
     await cli("off", "plugins");
     await cli("off", "clis");
-    expect(await status()).toMatchObject({ plugins: "off", clis: "off" });
+    expect(await status()).toMatchObject({ plugins: "off", clis: false });
     expect((await cli("on", "everything")).exitCode).not.toBe(0);
   });
 
@@ -32,15 +33,17 @@ describe("the command", () => {
     await cli("on", "plugins", "--ids", "one");
     await cli("on", "plugins", "--ids", "two");
     await cli("off", "plugins", "--ids", "one");
-    expect((await status()).plugins).toBe("two");
+    expect((await status()).plugins).toBe("listed (two)");
     await cli("on", "plugins", "--all");
     expect((await status()).plugins).toBe("all");
     await cli("off", "plugins", "--ids", "one");
     expect((await status()).plugins).toBe("all except one");
     await cli("on", "clis");
     await cli("off", "clis", "--ids", "codex");
-    expect((await status()).clis).toBe("claude-code");
-    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"]]) {
+    expect((await status()).selection.clis).toEqual(["claude-code"]);
+    await cli("on", "plugins", "--all", "--except", "two");
+    expect((await status()).plugins).toBe("all except two");
+    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"]]) {
       expect((await cli(...argv)).exitCode).not.toBe(0);
     }
   });
@@ -86,28 +89,45 @@ describe("the picker", () => {
     expect(await harness.behavior.callRpc("choices", null)).toMatchObject({ plugins: [{ id: "one" }], clis: [], problems: ["machine: timeout"] });
   });
 
-  it("keeps every one of several quick clicks", async () => {
+  it("shows a removed plugin that is still chosen, and a CLI without a version", async () => {
+    const { harness } = await start({ plugins: { gone: true } }, { plugins: [], cli: { codex: { ...codex("1", "1"), currentVersion: null } } });
+    expect(await harness.behavior.callRpc("choices", null)).toMatchObject({
+      plugins: [{ id: "gone", detail: "not installed", on: true }],
+      clis: [{ id: "codex", detail: "unknown version" }],
+    });
+  });
+
+  it("clicks stay a draft, also when the server sends a new list", () => {
+    const row = (id: string, on: boolean) => ({ id, name: id, detail: "", on });
+    const saved = { everyPlugin: false, plugins: [row("one", true), row("two", false)], clis: [row("codex", false)], problems: [] };
+    expect(isClean(NO_CLICKS)).toBe(true);
+    expect(toSelection(withDraft(saved, NO_CLICKS))).toEqual({ everyPlugin: false, plugins: { one: true, two: false }, clis: [] });
+    const draft = { everyPlugin: true, plugins: { one: false }, clis: { codex: true } };
+    const newer = { ...saved, plugins: [...saved.plugins, row("three", false)] };
+    expect(toSelection(withDraft(newer, draft))).toEqual({ everyPlugin: true, plugins: { one: false, two: true, three: true }, clis: ["codex"] });
+  });
+
+  it("saves the whole list at once", async () => {
     const { harness, status } = await start({});
-    const choose = (input: object) => harness.behavior.callRpc("choose", input);
-    await Promise.all([
-      choose({ target: "plugin", id: "one", on: true }),
-      choose({ target: "plugin", id: "two", on: true }),
-      choose({ target: "cli", id: "codex", on: true }),
-      choose({ target: "plugin", id: "one", on: false }),
-    ]);
-    expect(await status()).toMatchObject({ plugins: "two", clis: "codex" });
-    await choose({ target: "everyPlugin", on: true });
-    await choose({ target: "plugin", id: "two", on: false });
-    expect((await status()).plugins).toBe("all except two");
-    await choose({ target: "everyPlugin", on: false });
-    expect((await status()).plugins).toBe("off");
+    await harness.behavior.callRpc("save", { everyPlugin: true, plugins: { one: false, two: true }, clis: ["codex"] });
+    expect(await status()).toMatchObject({ plugins: "all except one", selection: { everyPlugin: true, plugins: { one: false }, clis: ["codex"] } });
+  });
+
+  it("a choice that changes nothing keeps a requested install", async () => {
+    const { harness, state, cli, history } = await start({ plugins: { one: true } }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0")], running: [{ id: "t", hostId: null }] });
+    await cli("run");
+    await cli("off", "plugins", "--ids", "two");
+    state.running = [];
+    const service = harness.behavior.runService("updater");
+    await vi.waitFor(async () => expect(await history()).toHaveLength(1));
+    service.controller.abort();
+    await service.done;
   });
 
   it("an unticked plugin that was waiting is not installed", async () => {
     const { harness, history } = await start({ everyPlugin: true, idleMinutes: 0 }, { updates: [pluginUpdate("one", "1.0.0", "1.1.0"), pluginUpdate("two", "1.0.0", "1.1.0")] });
     await harness.behavior.callRpc("check", null);
-    await harness.behavior.callRpc("choose", { target: "plugin", id: "one", on: false });
-    await harness.behavior.callRpc("check", null);
+    await harness.behavior.callRpc("save", { everyPlugin: true, plugins: { one: false }, clis: [] });
     const service = harness.behavior.runService("updater");
     await vi.waitFor(async () => expect(await history()).toMatchObject([{ name: "two" }]));
     service.controller.abort();

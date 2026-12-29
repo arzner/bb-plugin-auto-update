@@ -11,9 +11,9 @@ Installs updates once no thread has run for `idleMinutes` (default 15). Everythi
 bb auto-update status [--json]
 bb auto-update history [--json]
 bb auto-update run [--force] [--json]
-bb auto-update on plugins --ids <id,id>   # adds these; --all: every plugin, also later ones
+bb auto-update on plugins --ids <id,id>   # adds these; --all [--except <id,id>]: every plugin, also later ones
 bb auto-update on clis [--ids <id,id>]    # default: codex,claude-code
-bb auto-update off <plugins|clis> [--ids <id,id>]   # after --all, --ids makes exceptions
+bb auto-update off <plugins|clis> [--ids <id,id>]
 bb auto-update <on|off> self
 bb plugin config auto-update set <allowMajor|idleMinutes|notify> <value>
 ```

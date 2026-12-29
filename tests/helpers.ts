@@ -115,7 +115,7 @@ export async function start({ everyPlugin, plugins, clis, ...settings }: Partial
       },
     } as never,
   });
-  await bb.storage.kv.set("selection", { ...NOTHING, ...(everyPlugin && { everyPlugin }), ...(plugins && { plugins }), ...(clis && { clis }) });
+  if (everyPlugin || plugins || clis) await bb.storage.kv.set("selection", { ...NOTHING, ...(everyPlugin && { everyPlugin }), ...(plugins && { plugins }), ...(clis && { clis }) });
   await plugin(bb);
   const cli = async (...argv: string[]) => {
     const result = await harness.behavior.runCli(argv);

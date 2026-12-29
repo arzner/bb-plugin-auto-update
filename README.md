@@ -21,7 +21,7 @@ Then tick what to update in Settings → Auto Update, or use the commands below.
 
 ## What to update
 
-The list in the settings shows every installed plugin that bb does not update itself, and every command-line tool found on your machines. Tick single ones, or tick "All plugins, also ones you install later" and untick the exceptions.
+The list in the settings shows every installed plugin that bb does not update itself, and every command-line tool found on your machines. Tick single ones, or tick "All plugins, also ones you install later" and untick the exceptions. Nothing changes until you press **Save**.
 
 ## Settings
 
@@ -43,7 +43,7 @@ The list in the settings shows every installed plugin that bb does not update it
 ```sh
 bb auto-update status
 bb auto-update on plugins --ids my-plugin,other-plugin
-bb auto-update on plugins --all
+bb auto-update on plugins --all [--except my-plugin]
 bb auto-update on clis [--ids codex]
 bb auto-update on self
 bb auto-update off <plugins|clis> [--ids my-plugin]

@@ -62,10 +62,11 @@ export async function captureImages(options: ImageOptions): Promise<void> {
     {
       const page = await open();
       await settings(page);
-      // Clicks must survive a reload.
+      // Saved clicks must survive a reload.
       for (const on of [false, true]) {
         await page.getByLabel("Kanban").setChecked(on);
-        await page.waitForTimeout(1000);
+        await page.getByRole("button", { name: "Save" }).click();
+        await page.getByText("Not saved yet").waitFor({ state: "detached" });
         await settings(page);
         await page.getByLabel("Kanban").waitFor();
         if ((await page.getByLabel("Kanban").isChecked()) !== on) throw new Error("a click in the picker was not saved");

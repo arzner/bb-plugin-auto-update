@@ -8,7 +8,7 @@ Code while bb is idle. Read `README.md` first.
 - `src/engine.ts`: hourly check, idle wait, installs, history. Never updates this plugin.
 - `src/self-update.ts`: the Automations script that updates this plugin from outside.
 - `src/server.ts`: settings, `bb auto-update` command, RPC, the message hold.
-- `src/app.tsx`: the picker and the update list in Settings. `src/choices.ts`: what the picker offers.
+- `src/app.tsx`: the picker and the update list in Settings. `src/choices.ts`: what the picker offers. `src/draft.ts`: its unsaved clicks.
 - `tools/livecheck.ts`: real updates in two throwaway bbs.
 
 ## Rules
