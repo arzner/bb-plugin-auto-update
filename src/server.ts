@@ -2,11 +2,25 @@ import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb
 
 import { rpcContract, type Status } from "./contract.js";
 import { Engine, releaseKey, type HistoryEntry } from "./engine.js";
+import { listChoices } from "./choices.js";
 import { SelfUpdate } from "./self-update.js";
-import { parseIds, SETTINGS, type Settings } from "./settings.js";
+import {
+  anyPluginSelected,
+  chooseClis,
+  choosePlugins,
+  DEFAULT_CLIS,
+  describePlugins,
+  NOTHING,
+  parseIds,
+  selectionSchema,
+  SETTINGS,
+  type Selection,
+  type Settings,
+} from "./settings.js";
 
 const TICK_MS = 30_000;
 const JSON_OPTION = { type: "boolean", description: "Print machine-readable JSON" } as const;
+const SELECTION_KEY = "selection";
 const TARGETS = ["plugins", "clis", "self"] as const;
 
 function when(at: number | null): string {
@@ -20,7 +34,7 @@ function historyLine(entry: HistoryEntry): string {
 function statusText(status: Status): string {
   const lines = [
     `Plugins:      ${status.plugins}`,
-    `CLIs:         ${status.clis ? "on" : "off"}`,
+    `CLIs:         ${status.clis}`,
     `This plugin:  ${!status.self.on ? "off" : status.self.automationId === null ? "on, but its automation is missing" : `on (automation ${status.self.automationId}${status.self.enabled ? "" : ", paused"})`}`,
     `Last check:   ${when(status.lastCheckAt)}`,
     `Threads:      ${status.runningThreads > 0 ? `${status.runningThreads} running` : `idle for ${Math.floor(status.idleForMs / 60_000)} min`}; updates install after ${status.idleMinutes} idle min`,
@@ -35,18 +49,36 @@ function statusText(status: Status): string {
 
 export default async function plugin(bb: BbPluginApi): Promise<void> {
   const settings = bb.settings.define(SETTINGS);
-  const getSettings = (): Promise<Settings> => settings.get();
+  const getSelection = async (): Promise<Selection> => {
+    const stored = await bb.storage.kv.get(SELECTION_KEY);
+    return stored === undefined ? NOTHING : selectionSchema.parse(stored);
+  };
+  const getSettings = async (): Promise<Settings> => ({ ...(await settings.get()), ...(await getSelection()) });
   const selfUpdate = new SelfUpdate(bb);
   let wake = (): void => {};
   let selfSynced = false;
   const engine = new Engine({ bb, getSettings, onChange: () => bb.realtime.publish("changed", null) });
 
+  let choosing: Promise<unknown> = Promise.resolve();
+  /** One change at a time, so quick clicks do not overwrite each other. */
+  function choose(change: (selection: Selection) => Selection): Promise<void> {
+    const done = choosing.then(async () => {
+      await bb.storage.kv.set(SELECTION_KEY, change(await getSelection()));
+      engine.settingsChanged();
+      bb.realtime.publish("choices", null);
+      bb.realtime.publish("changed", null);
+      wake();
+    });
+    choosing = done.catch(() => {});
+    return done;
+  }
+
   async function status(): Promise<Status> {
     const [current, snapshot] = await Promise.all([getSettings(), engine.snapshot()]);
     const self = await selfUpdate.status(current.selfUpdate);
     return {
-      plugins: current.pluginUpdates === "listed" ? `listed (${parseIds(current.pluginIds).join(", ") || "none listed"})` : current.pluginUpdates,
-      clis: current.cliUpdates,
+      plugins: describePlugins(current),
+      clis: current.clis.join(", ") || "off",
       self: { on: current.selfUpdate, ...self },
       idleMinutes: current.idleMinutes,
       ...snapshot,
@@ -120,6 +152,15 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     async status() {
       return { status: await status(), history: (await engine.history()).slice(0, 20) };
     },
+    async choices() {
+      return listChoices(bb, await getSelection());
+    },
+    async choose(input) {
+      if (input.target === "everyPlugin") await choose((selection) => ({ ...selection, everyPlugin: input.on, plugins: {} }));
+      else if (input.target === "plugin") await choose((selection) => choosePlugins(selection, [input.id], input.on));
+      else await choose((selection) => chooseClis(selection, [input.id], input.on));
+      return { ok: true as const };
+    },
     async check() {
       await engine.check();
       return { ok: true as const };
@@ -154,7 +195,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           },
           async run({ options }) {
             const current = await getSettings();
-            if (current.pluginUpdates === "off" && !current.cliUpdates) {
+            if (!anyPluginSelected(current) && current.clis.length === 0) {
               throw new PluginCliError("automatic updates are off", { code: "updates_off", hint: "Run `bb auto-update on clis` or `bb auto-update on plugins`." });
             }
             const snapshot = await engine.check({ retryFailed: options.force === true });
@@ -187,33 +228,34 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           summary: "Turn on automatic updates for plugins, clis or self",
           positionals: [{ name: "target", description: TARGETS.join(", "), required: true }],
           options: {
-            ids: { type: "string", description: "Plugin IDs to update, comma-separated (plugins only)" },
-            all: { type: "boolean", description: "Update every plugin (plugins only)" },
+            ids: { type: "string", description: "Plugin or provider IDs to add, comma-separated (without it, clis means Codex and Claude Code)" },
+            all: { type: "boolean", description: "Update every plugin, also ones installed later (plugins only)" },
           },
           async run({ positionals, options }) {
             const target = parseTarget(positionals.target);
-            if (target === "clis") await settings.experimental_set({ cliUpdates: true });
-            else if (target === "self") await settings.experimental_set({ selfUpdate: true });
-            else if (options.all) await settings.experimental_set({ pluginUpdates: "all" });
-            else {
-              const pluginIds = options.ids ?? (await getSettings()).pluginIds;
-              if (parseIds(pluginIds).length === 0) {
-                throw new PluginCliError("no plugins are listed", { code: "no_plugins", hint: "Pass --ids <id,id> or --all." });
-              }
-              await settings.experimental_set({ pluginUpdates: "listed", pluginIds });
+            const ids = idsFor(target, options.ids);
+            if (options.all === true && (target !== "plugins" || ids !== null)) {
+              throw new PluginCliError("--all works only for plugins and without --ids", { code: "invalid_value" });
             }
-            return { exitCode: 0, stdout: `Automatic updates for ${target} are on.` };
+            if (target === "self") await settings.experimental_set({ selfUpdate: true });
+            else if (target === "clis") await choose((selection) => chooseClis(selection, ids ?? DEFAULT_CLIS, true));
+            else if (options.all) await choose((selection) => ({ ...selection, everyPlugin: true, plugins: {} }));
+            else if (ids !== null) await choose((selection) => choosePlugins(selection, ids, true));
+            else throw new PluginCliError("say which plugins", { code: "no_plugins", hint: "Pass --ids <id,id> or --all." });
+            return { exitCode: 0, stdout: `Automatic updates for ${ids?.join(", ") ?? target} are on.` };
           },
         }),
         off: cliCommand({
           summary: "Turn off automatic updates for plugins, clis or self",
           positionals: [{ name: "target", description: TARGETS.join(", "), required: true }],
-          async run({ positionals }) {
+          options: { ids: { type: "string", description: "Only these plugin or provider IDs, comma-separated" } },
+          async run({ positionals, options }) {
             const target = parseTarget(positionals.target);
-            if (target === "clis") await settings.experimental_set({ cliUpdates: false });
-            else if (target === "self") await settings.experimental_set({ selfUpdate: false });
-            else await settings.experimental_set({ pluginUpdates: "off" });
-            return { exitCode: 0, stdout: `Automatic updates for ${target} are off.` };
+            const ids = idsFor(target, options.ids);
+            if (target === "self") await settings.experimental_set({ selfUpdate: false });
+            else if (target === "clis") await choose((selection) => (ids === null ? { ...selection, clis: [] } : chooseClis(selection, ids, false)));
+            else await choose((selection) => (ids === null ? { ...selection, everyPlugin: false, plugins: {} } : choosePlugins(selection, ids, false)));
+            return { exitCode: 0, stdout: `Automatic updates for ${ids?.join(", ") ?? target} are off.` };
           },
         }),
       },
@@ -227,4 +269,14 @@ function parseTarget(value: string): (typeof TARGETS)[number] {
     throw new PluginCliError(`unknown target "${value}"`, { code: "invalid_value", hint: `Use one of: ${TARGETS.join(", ")}.` });
   }
   return target;
+}
+
+/** Null without `--ids`. */
+function idsFor(target: (typeof TARGETS)[number], value: string | undefined): string[] | null {
+  if (value === undefined) return null;
+  const ids = parseIds(value);
+  if (target === "self" || ids.length === 0) {
+    throw new PluginCliError(target === "self" ? "--ids works only for plugins and clis" : "--ids is empty", { code: "invalid_value" });
+  }
+  return ids;
 }

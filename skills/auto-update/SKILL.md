@@ -11,10 +11,11 @@ Installs updates once no thread has run for `idleMinutes` (default 15). Everythi
 bb auto-update status [--json]
 bb auto-update history [--json]
 bb auto-update run [--force] [--json]
-bb auto-update on plugins --ids <id,id>   # or --all
-bb auto-update on <clis|self>
-bb auto-update off <plugins|clis|self>
-bb plugin config auto-update set <allowMajor|idleMinutes|cliProviders|notify> <value>
+bb auto-update on plugins --ids <id,id>   # adds these; --all: every plugin, also later ones
+bb auto-update on clis [--ids <id,id>]    # default: codex,claude-code
+bb auto-update off <plugins|clis> [--ids <id,id>]   # after --all, --ids makes exceptions
+bb auto-update <on|off> self
+bb plugin config auto-update set <allowMajor|idleMinutes|notify> <value>
 ```
 
 - Turn something on only when the user asks: plugins run with full access, and an automatic update installs code nobody reviewed.
