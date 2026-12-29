@@ -3,6 +3,7 @@ import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb
 import { rpcContract, type Status } from "./contract.js";
 import { Engine, releaseKey, type HistoryEntry } from "./engine.js";
 import { listChoices } from "./choices.js";
+import { normalize, sameSelection } from "./draft.js";
 import { SelfUpdate } from "./self-update.js";
 import {
   anyPluginSelected,
@@ -10,7 +11,6 @@ import {
   choosePlugins,
   DEFAULT_CLIS,
   describePlugins,
-  normalize,
   NOTHING,
   parseIds,
   selectionSchema,
@@ -68,7 +68,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       const before = await getSelection();
       const after = normalize(change(before));
       // A change without effect must not cancel a requested install.
-      if (JSON.stringify(after) === JSON.stringify(normalize(before))) return;
+      if (sameSelection(before, after)) return;
       await bb.storage.kv.set(SELECTION_KEY, after);
       engine.settingsChanged();
       bb.realtime.publish("changed", null);
@@ -76,6 +76,16 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
     });
     choosing = done.catch(() => {});
     return done;
+  }
+
+  /** A mistyped ID must not pass as an exception or as turned off. */
+  async function requireKnown(ids: string[] | null): Promise<void> {
+    if (ids === null) return;
+    const known = new Set([...(await bb.sdk.plugins.list()).plugins.map((plugin) => plugin.id), ...Object.keys((await getSelection()).plugins)]);
+    const unknown = ids.filter((id) => !known.has(id));
+    if (unknown.length > 0) {
+      throw new PluginCliError(`not installed: ${unknown.join(", ")}`, { code: "unknown_plugin", hint: "Use the IDs from `bb plugin list`." });
+    }
   }
 
   async function status(): Promise<Status> {
@@ -166,7 +176,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
       return { ok: true as const };
     },
     async check() {
-      await engine.check();
+      // The engine looks only for CLIs that are picked; the list also offers new ones.
+      await Promise.all([engine.check(), getSelection().then((selection) => listChoices(bb, selection, true))]);
       bb.realtime.publish("changed", null);
       return { ok: true as const };
     },
@@ -245,6 +256,8 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
             if (options.all === true && (target !== "plugins" || ids !== null)) {
               throw new PluginCliError("--all works only for plugins and without --ids", { code: "invalid_value" });
             }
+            await requireKnown(except);
+            if (target === "plugins") await requireKnown(ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: true });
             else if (target === "clis") await choose((selection) => chooseClis(selection, ids ?? DEFAULT_CLIS, true));
             else if (options.all) await choose((selection) => choosePlugins({ ...selection, everyPlugin: true, plugins: {} }, except ?? [], false));
@@ -260,6 +273,7 @@ export default async function plugin(bb: BbPluginApi): Promise<void> {
           async run({ positionals, options }) {
             const target = parseTarget(positionals.target);
             const ids = idsFor(target, options.ids);
+            if (target === "plugins") await requireKnown(ids);
             if (target === "self") await settings.experimental_set({ selfUpdate: false });
             else if (target === "clis") await choose((selection) => (ids === null ? { ...selection, clis: [] } : chooseClis(selection, ids, false)));
             else await choose((selection) => (ids === null ? { ...selection, everyPlugin: false, plugins: {} } : choosePlugins(selection, ids, false)));

@@ -5,9 +5,9 @@ import { cliSelected, pluginSelected, type Selection } from "./settings.js";
 
 const byName = (a: Choice, b: Choice) => a.name.localeCompare(b.name);
 
-/** Everything the user can pick, with its current choice. */
-export async function listChoices(bb: BbPluginApi, selection: Selection): Promise<Choices> {
-  const [plugins, { clis, problems }] = await Promise.all([listPlugins(bb, selection), listClis(bb, selection)]);
+/** Everything the user can pick, with its current choice. `refresh` makes the machines look for their CLIs again. */
+export async function listChoices(bb: BbPluginApi, selection: Selection, refresh = false): Promise<Choices> {
+  const [plugins, { clis, problems }] = await Promise.all([listPlugins(bb, selection), listClis(bb, selection, refresh)]);
   return { everyPlugin: selection.everyPlugin, plugins, clis, problems };
 }
 
@@ -26,11 +26,11 @@ async function listPlugins(bb: BbPluginApi, selection: Selection): Promise<Choic
   return [...rows, ...removed.map(([id, on]) => ({ id, name: id, detail: "not installed", on }))].sort(byName);
 }
 
-async function listClis(bb: BbPluginApi, selection: Selection): Promise<{ clis: Choice[]; problems: string[] }> {
+async function listClis(bb: BbPluginApi, selection: Selection, refresh: boolean): Promise<{ clis: Choice[]; problems: string[] }> {
   const found = new Map<string, { name: string; versions: Set<string> }>();
   const problems: string[] = [];
   const hosts = (await bb.sdk.hosts.list()).filter((host) => host.status === "connected");
-  const results = await Promise.allSettled(hosts.map((host) => bb.sdk.hosts.providerCliStatus({ hostId: host.id })));
+  const results = await Promise.allSettled(hosts.map((host) => bb.sdk.hosts.providerCliStatus({ hostId: host.id, refresh })));
   results.forEach((result, index) => {
     if (result.status === "rejected") {
       problems.push(`${hosts[index]!.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);

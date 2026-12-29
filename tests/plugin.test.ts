@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { isClean, NO_CLICKS, toSelection, withDraft } from "../src/draft.js";
+import { NO_CLICKS, sameSelection, toSelection, withDraft } from "../src/draft.js";
 import { SELF_UPDATE_SCRIPT } from "../src/self-update.js";
 import { codex, pluginUpdate, start } from "./helpers.js";
 
@@ -43,7 +43,7 @@ describe("the command", () => {
     expect((await status()).selection.clis).toEqual(["claude-code"]);
     await cli("on", "plugins", "--all", "--except", "two");
     expect((await status()).plugins).toBe("all except two");
-    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"]]) {
+    for (const argv of [["on", "clis", "--all"], ["on", "self", "--ids", "x"], ["off", "plugins", "--ids", ","], ["on", "plugins", "--all", "--ids", "one"], ["on", "plugins", "--except", "one"], ["off", "plugins", "--ids", "auto-update"], ["on", "plugins", "--all", "--except", "One"], ["off", "plugins", "--ids", "typo"]]) {
       expect((await cli(...argv)).exitCode).not.toBe(0);
     }
   });
@@ -100,11 +100,27 @@ describe("the picker", () => {
   it("clicks stay a draft, also when the server sends a new list", () => {
     const row = (id: string, on: boolean) => ({ id, name: id, detail: "", on });
     const saved = { everyPlugin: false, plugins: [row("one", true), row("two", false)], clis: [row("codex", false)], problems: [] };
-    expect(isClean(NO_CLICKS)).toBe(true);
     expect(toSelection(withDraft(saved, NO_CLICKS))).toEqual({ everyPlugin: false, plugins: { one: true, two: false }, clis: [] });
     const draft = { everyPlugin: true, plugins: { one: false }, clis: { codex: true } };
     const newer = { ...saved, plugins: [...saved.plugins, row("three", false)] };
     expect(toSelection(withDraft(newer, draft))).toEqual({ everyPlugin: true, plugins: { one: false, two: true, three: true }, clis: ["codex"] });
+  });
+
+  it("keeps clicks on rows that went away, and IDs named like object members", () => {
+    const row = (id: string) => ({ id, name: id, detail: "", on: false });
+    const saved = { everyPlugin: false, plugins: [row("constructor")], clis: [row("constructor")], problems: [] };
+    expect(toSelection(withDraft(saved, NO_CLICKS))).toEqual({ everyPlugin: false, plugins: Object.fromEntries([["constructor", false]]), clis: [] });
+    const draft = { everyPlugin: true, plugins: { gone: false }, clis: { away: true } };
+    const shown = toSelection(withDraft(saved, draft));
+    expect(sameSelection(shown, { everyPlugin: true, plugins: { gone: false }, clis: ["away"] })).toBe(true);
+    expect(sameSelection(shown, { everyPlugin: true, plugins: {}, clis: ["away"] })).toBe(false);
+  });
+
+  it("Check now makes the machines look again even when no CLI is picked", async () => {
+    const providerCliStatus = vi.fn(async () => ({}));
+    const { harness } = await start({}, {}, { hosts: { providerCliStatus } });
+    await harness.behavior.callRpc("check", null);
+    expect(providerCliStatus).toHaveBeenCalledWith({ hostId: "host_1", refresh: true });
   });
 
   it("saves the whole list at once", async () => {

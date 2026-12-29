@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
 
 import type { Choice, Choices, rpcContract, Status } from "./contract.js";
-import { isClean, NO_CLICKS, toSelection, withDraft, type Draft } from "./draft.js";
+import { NO_CLICKS, sameSelection, toSelection, withDraft, type Draft } from "./draft.js";
 import type { HistoryEntry } from "./engine.js";
 
 const OUTCOMES: Record<HistoryEntry["outcome"], string> = {
@@ -52,11 +52,13 @@ function Picker() {
     const request = ++latest.current;
     try {
       const next = await rpc.call("choices");
-      if (request !== latest.current) return;
+      if (request !== latest.current) return null;
       setSaved(next);
       setError(null);
+      return next;
     } catch (cause) {
       if (request === latest.current) setError(cause instanceof Error ? cause.message : String(cause));
+      return null;
     }
   }, [rpc]);
   // Also after a lost connection: bb does not repeat the signals missed meanwhile.
@@ -65,7 +67,9 @@ function Picker() {
 
   if (saved === null) return <p className="text-sm text-muted-foreground">{error ?? "Loading…"}</p>;
   const shown = withDraft(saved, draft);
-  const clean = isClean(draft);
+  const clean = sameSelection(toSelection(saved), toSelection(shown));
+  // Clicks that cancel each other out must not hide a later change from elsewhere.
+  if (clean && draft !== NO_CLICKS && !saving) setDraft(NO_CLICKS);
   const all: Choice = { id: "", name: "All plugins, also ones you install later", detail: "", on: shown.everyPlugin };
 
   async function save() {
@@ -77,7 +81,11 @@ function Picker() {
       setDraft(NO_CLICKS);
       await load();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      // Only the answer may be lost: then the server already has this choice.
+      const now = await load();
+      if (now === null || !sameSelection(toSelection(now), toSelection(shown))) {
+        setError(`Could not confirm that the choice was saved: ${cause instanceof Error ? cause.message : String(cause)}`);
+      }
     } finally {
       setSaving(false);
     }

@@ -10,12 +10,25 @@ export interface Draft {
 }
 export const NO_CLICKS: Draft = { everyPlugin: null, plugins: {}, clis: {} };
 
-export const isClean = (draft: Draft): boolean =>
-  draft.everyPlugin === null && Object.keys(draft.plugins).length + Object.keys(draft.clis).length === 0;
+/** Keeps only choices that differ from `everyPlugin`, in a fixed order, so equal selections compare equal. */
+export function normalize({ everyPlugin, plugins, clis }: Selection): Selection {
+  const exceptions = Object.entries(plugins).filter(([, on]) => on !== everyPlugin);
+  return { everyPlugin, plugins: Object.fromEntries(exceptions.sort(([a], [b]) => (a < b ? -1 : 1))), clis: [...new Set(clis)].sort() };
+}
+
+export const sameSelection = (one: Selection, other: Selection): boolean => JSON.stringify(normalize(one)) === JSON.stringify(normalize(other));
+
+/** A row that went away after the click stays, or the click would be lost. */
+function apply(rows: Choice[], clicks: Record<string, boolean>, all: boolean | null): Choice[] {
+  const gone = Object.keys(clicks).filter((id) => !rows.some((row) => row.id === id));
+  return [...rows, ...gone.map((id) => ({ id, name: id, detail: "no longer found", on: false }))].map((row) => ({
+    ...row,
+    on: Object.hasOwn(clicks, row.id) ? clicks[row.id]! : (all ?? row.on),
+  }));
+}
 
 /** What the list shows. A click on "All plugins" sets every plugin; later clicks make exceptions. */
 export function withDraft(saved: Choices, draft: Draft): Choices {
-  const apply = (rows: Choice[], clicks: Record<string, boolean>, all: boolean | null) => rows.map((row) => ({ ...row, on: clicks[row.id] ?? all ?? row.on }));
   return {
     ...saved,
     everyPlugin: draft.everyPlugin ?? saved.everyPlugin,

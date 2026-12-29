@@ -65,12 +65,6 @@ export function cliSelected(selection: Selection, providerId: string): boolean {
   return selection.clis.includes(providerId);
 }
 
-/** Keeps only choices that differ from `everyPlugin`, in a fixed order, so equal selections compare equal. */
-export function normalize({ everyPlugin, plugins, clis }: Selection): Selection {
-  const exceptions = Object.entries(plugins).filter(([, on]) => on !== everyPlugin);
-  return { everyPlugin, plugins: Object.fromEntries(exceptions.sort(([a], [b]) => (a < b ? -1 : 1))), clis: [...new Set(clis)].sort() };
-}
-
 export function choosePlugins(selection: Selection, ids: string[], on: boolean): Selection {
   return { ...selection, plugins: { ...selection.plugins, ...Object.fromEntries(ids.map((id) => [id, on])) } };
 }
