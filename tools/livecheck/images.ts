@@ -72,8 +72,6 @@ export async function captureImages(options: ImageOptions): Promise<void> {
       }
       await page.getByRole("heading", { name: "What to update" }).evaluate((element) => element.scrollIntoView({ block: "start" }));
       await shoot(page, "screenshots/settings.png");
-      await updateList(page);
-      await shoot(page, "screenshots/updates.png");
     }
     {
       const page = await open();

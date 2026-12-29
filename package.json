@@ -36,7 +36,6 @@
   "bbMarketplace": {
     "category": "utilities",
     "screenshots": [
-      "./screenshots/updates.png",
       "./screenshots/settings.png",
       "./screenshots/self-update.png"
     ]

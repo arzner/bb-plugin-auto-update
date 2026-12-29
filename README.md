@@ -34,9 +34,9 @@ The list in the settings shows every installed plugin that bb does not update it
 
 ## Screenshots
 
-| Settings | Updates | Self-update |
-| --- | --- | --- |
-| ![Settings](screenshots/settings.png) | ![Updates](screenshots/updates.png) | ![Automation](screenshots/self-update.png) |
+| Settings | Self-update |
+| --- | --- |
+| ![Settings](screenshots/settings.png) | ![Automation](screenshots/self-update.png) |
 
 ## Commands
 
